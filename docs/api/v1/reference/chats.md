@@ -12,6 +12,7 @@
 - [PUT /api/v1/chats/{chatId}/sampling](#ep-put-api-v1-chats-chatid-sampling)
 - [GET /api/v1/chats/{chatId}/variables](#ep-get-api-v1-chats-chatid-variables)
 - [PUT /api/v1/chats/{chatId}/variables](#ep-put-api-v1-chats-chatid-variables)
+- [Selected message variables (character and group)](#message-variable-editing)
 - [GET /api/v1/chats/{chatId}/world-info](#ep-get-api-v1-chats-chatid-world-info)
 - [PUT /api/v1/chats/{chatId}/world-info](#ep-put-api-v1-chats-chatid-world-info)
 
@@ -31,7 +32,7 @@ Read a stable-indexed page of ST chat messages.
 - `limit` (query; integer)
 - `before` (query; integer): Return the newest messages with index below this value.
 - `after` (query; integer): Return the oldest messages with index above this value.
-- `render` (query; boolean): Add read-only native display projections with default macro facts. Native clients use POST /render to supply device facts privately.
+- `render` (query; boolean): Add read-only native display projections and their matching whole-transcript byte revision with default macro facts. Native clients use POST /render to supply device facts privately.
 
 **HEADERS**
 - No endpoint-specific headers. Apply the [global authentication and content-type rules](../chapters/global-concepts.md).
@@ -182,9 +183,38 @@ Read a transcript page with display-ready text and optional client context.
     - `lastGenerationType` (string): Previously observed generation type for preview; actual dispatch uses its accepted type.
 
 **RETURN**
-- `200`: Stable-indexed page with raw messages and native display projections. No provider call or transcript write.
+- `200`: Stable-indexed page with raw messages, native display projections and `revision`. No provider call or transcript write.
 - `400`: Invalid native context.
 - `422`: Corrupt transcript/card or bounded regex evaluation failure.
+
+`revision` is SHA-256 of the exact bytes parsed for the returned page, including
+the full transcript and stored metadata, before any asynchronous display work.
+It uses the same byte-digest format as `/snapshot`, not a hash of the page or
+reserialized JSON. A concurrent update can make this snapshot stale; the token
+does not cover settings, cards or `nativeContext`, and grants no write authority.
+Compare only within the same selected account/chat and retain existing selection
+and lifecycle checks. Changing device facts or display rules can change the
+projection without changing this transcript token.
+
+`GET /chats/{chatId}?render=true` returns the same revision contract. Raw paging
+is unchanged. These paged reads retain their existing paging/worker limits;
+the complete `/snapshot` endpoint's 8 MiB/10000-message limits are not imposed.
+Rendered pages also carry `headerPresent` so clients can map raw row indexes to
+header-excluding helper message IDs without guessing from a partial page.
+The separate [native display protocol](tavern-helper.md#native-displayed-node-capabilities)
+can bind explicitly granted real client nodes; this field alone grants no access.
+Rendered pages include `formattingPolicy: "native-safe-showdown-v1"` when
+`resources.nativeMessageFormatting` is advertised. Existing text projections
+remain unchanged; character text rows also include `native_display_html` and
+`native_display_reasoning_html`, while group `views` include `html` and
+`reasoningHtml`. These are transient HTML projections after display regex, with
+fixed Markdown options, a fixed tag allowlist, no attributes and no active/embed
+subtrees or remote loads. Raw text and reasoning remain available separately.
+This is an explicit native policy, not synchronous source `messageFormatting`,
+live DOM handles, syntax highlighting or participant/rendered-event parity.
+Display regex depth counts every non-system history row, including legacy rows
+without string text; only actual string messages receive display projections.
+Pagination does not narrow that full-history depth calculation.
 
 <a id="ep-get-api-v1-chats-chatid-sampling"></a>
 
@@ -306,6 +336,67 @@ Replace only local variables, preserving transcript and other metadata.
 - `404`: Chat does not exist.
 - `409`: Variables changed or a generation admission blocks editing.
 - `422`: Invalid transcript/UTF-8/header/state or oversized variable document; no partial replacement.
+
+<a id="message-variable-editing"></a>
+
+## Selected message variables
+
+**ENDPOINTS**
+
+- `GET /api/v1/chats/{chatId}/messages/{index}/variables?characterId=…`
+- `PUT /api/v1/chats/{chatId}/messages/{index}/variables?characterId=…`
+- `GET /api/v1/groups/{groupId}/chats/{chatId}/messages/{index}/variables`
+- `PUT /api/v1/groups/{groupId}/chats/{chatId}/messages/{index}/variables`
+
+Check `resources.messageVariables` or `resources.groupMessageVariables` before
+offering the corresponding native editor. Group access requires that the exact
+group descriptor still attaches the selected chat; shared chats use one transcript
+and one generation fence across group references.
+
+`index` is a canonical nonnegative safe-integer path segment and uses the existing
+paged/stored-row index, not a header-free snapshot offset. A metadata header
+occupies index 0 and is not editable. Legacy headerless groups start at index 0
+and remain headerless after saving. Character transcripts require their header.
+Only the currently selected `swipe_id` (default 0) is read or replaced.
+
+**GET** returns only `MessageVariableState`:
+
+```json
+{"revision":"opaque revision token","index":1,"swipeId":0,"variables":{"count":3}}
+```
+
+The response is `Cache-Control: no-store`; no raw transcript, provider settings or
+credentials are included. Absent/null containers or selected slots read as `{}`.
+Array containers and source legacy numeric-key objects are supported. Other
+malformed stored containers, slots or swipe selections fail visibly.
+
+**PUT** accepts exactly `{"expectedRevision":"…","variables":{…}}`.
+The complete object replaces the selected slot; omitted keys are deleted, including
+nested content. Unicode and special object keys remain JSON data. Variables are
+limited to 7,340,032 serialized UTF-8 bytes; the resulting complete transcript must
+remain within 8 MiB. No truncation or partial replacement is performed.
+
+The revision binds the entire strict transcript byte snapshot, row index and
+selected swipe, plus the selected group descriptor revision for groups. Text,
+metadata, swipe selection, other-swipe data, insertion or deletion therefore
+invalidates an inspected draft. Reload explicitly after a conflict; do not retry
+automatically. Saves preserve opaque headers, all unrelated rows and every other
+swipe. Legacy numeric-key containers normalize to source-style swipe arrays;
+existing array slots, including unselected nulls, are retained.
+
+Generic saves do not evaluate macros or apply registered script schemas. The native
+editor may separately request live schema validation with type `message` and the
+exact conversation/message selection; validation does not itself save.
+
+**RETURN**
+
+- `200`: Inspected or saved `MessageVariableState` with its revision.
+- `400`: Invalid/noncanonical index, header index, body, unknown field or nonobject variables.
+- `404`: Missing message/chat/group or a chat not attached to the selected group.
+- `409`: Stale transcript/selection/group revision, deleted PUT target, or active/unresolved generation.
+- `413`: Complete input or resulting transcript exceeds the strict 8 MiB snapshot bound.
+- `422`: Invalid UTF-8/JSONL/header, unsafe/symlinked storage, malformed stored containers/swipes, or variables over 7 MiB. Existing bytes are not salvaged or repaired.
+
 
 <a id="ep-get-api-v1-chats-chatid-world-info"></a>
 

@@ -28,6 +28,12 @@ List supported API v1 capabilities.
 - `200`: Capability document.
   - `application/json` response
 
+`resources.promptFieldOverrides` describes seven bounded temporary text fields for
+ordinary character generation and preview. `resources.promptHistoryOverrides`
+additionally exposes replacement history, World Info depth control and temporary
+author-note text on normal character turns only. Neither implies group support or
+full preset compatibility; see [generations](generations.md).
+
 <a id="ep-get-api-v1-companion-health"></a>
 
 ## GET /api/v1/companion/health

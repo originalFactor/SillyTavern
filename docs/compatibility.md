@@ -130,9 +130,16 @@ The sample's SPreset script is downloaded remotely. It hooks generation and
 prompt ordering, changes regex ordering, adds settings UI, and supports custom
 request/output scripts. The CatGod menu depends on top-window access,
 `localStorage`, observers, viewport measurements, computed styles, and
-SillyTavern events. Those APIs are outside the current adapters. A host bridge
-could expose selected events and measurements, but would not itself provide
-these extensions' full behavior.
+SillyTavern events. The separately approved client-owned source browser runtime
+supplies a browser realm for selected source-script behavior; it is not the
+virtual-DOM or WebSocket adapter described above. Its DOM and initial
+chat/settings snapshot require explicit `dom` approval. Outbound network access
+requires separate explicit `network` approval. It can load remote code outside
+the local plan digest; the reviewed digest does not pin those dependencies.
+Native account-data operations require explicit `data` approval. These grants do
+not imply complete browser parity. The sample preset and its extensions have
+not passed end-to-end tests; its full viewport behavior and required mutable
+host APIs remain unverified.
 
 | Sample behavior | Status |
 | --- | --- |
@@ -147,5 +154,7 @@ these extensions' full behavior.
 The upstream browser tree is retained under `compat-source/upstream/` for
 reference and compatibility analysis. It is not served. The virtual DOM and
 RPC adapters do not implement Tavern Helper, SPreset hooks, remote scheduled
-tasks, or the CatGod menu. Android host design notes are in
+tasks, or the CatGod menu. The separate source browser runtime remains
+capability-gated and does not establish full parity. Android host design notes
+are in
 [`android-extension-host.md`](android-extension-host.md).

@@ -51,7 +51,10 @@ List native SillyTavern group descriptors.
 
 **ENDPOINT**: `/api/v1/groups`
 
-Create a native group descriptor.
+Create a native group descriptor. `members` accepts 0–32 character avatar filenames.
+Duplicate members and disabled entries for removed members retain their source
+order, including duplicate disabled entries; no implicit cleanup occurs. Empty
+groups retain no selected speaker.
 
 **PARAMS**
 - None.
@@ -256,6 +259,21 @@ Delete one group chat and update its group descriptor.
 **ENDPOINT**: `/api/v1/groups/{groupId}/chats/{chatId}/generations`
 
 Admit a durable group generation.
+`resources.groupChatRawPrompt` separately advertises an optional `rawPrompt`
+plan for `normal`, `regenerate` and `continue`. The same bounded
+[raw plan](generations.md#ep-post-api-v1-generations) is prepared separately in
+each selected member's group macro/World Info context. Only the first member
+consumes the submitted input; later members see the updated history without
+replaying that input's macros or storage regex. Plans participate in durable
+caller-key identity; observation never replays requests.
+
+Group regeneration replaces the previous generation batch on the first member's
+successful commit. An earlier failure leaves the old batch intact; a later
+failure or cancellation keeps completed replacement rows and no unfinished
+reply. Continuation uses the real last speaker and reply even if caller history
+or ordering omits them. Quiet requests, client tool execution and ordinary
+`promptOverrides` remain unsupported. This does not enable full `features.groupChats`.
+
 
 **PARAMS**
 - `groupId` (path, required; string)
@@ -268,9 +286,10 @@ Admit a durable group generation.
 - Required `application/json`
   - `clientRequestId` (string, required)
   - `input` (string)
-  - `type` (string)
+  - `type` (string; `normal`, `regenerate` or `continue`)
   - `overrides` (object)
   - `nativeContext` (object)
+  - `rawPrompt` (object; optional bounded raw assembly plan)
 
 **RETURN**
 - `202`: Accepted or previously admitted generation.
@@ -342,6 +361,12 @@ Edit an unchanged group message using native text processing.
 **ENDPOINT**: `/api/v1/groups/{groupId}/chats/{chatId}/preview`
 
 Prepare a group member's prompt without dispatching a provider request.
+Optional `rawPrompt` uses the selected member's actual group context and the
+same assembly as the first dispatched member. Preview writes no transcript,
+macro metadata or settings. For `continue`, the selected member must own the
+last stored reply; for `regenerate`, the previous batch is removed in memory
+only. Quiet group preview and ordinary `promptOverrides` return `422`.
+
 
 **PARAMS**
 - `groupId` (path, required; string)
@@ -354,9 +379,10 @@ Prepare a group member's prompt without dispatching a provider request.
 - Required `application/json`
   - `characterId` (string, required)
   - `input` (string)
-  - `type` (string)
+  - `type` (string; `normal`, `regenerate` or `continue`)
   - `overrides` (object)
   - `nativeContext` (object)
+  - `rawPrompt` (object; optional, advertised by `resources.groupChatRawPrompt`)
 
 **RETURN**
 - `200`: Prepared prompt and warnings.
@@ -387,9 +413,21 @@ Read a group transcript page and its native display projections.
   - `nativeContext` (object)
 
 **RETURN**
-- `200`: Raw page
+- `200`: Raw page, indexed display views, warnings and the matching transcript `revision`.
 - `400`: Invalid display context.
 - `404`: Group chat not found.
+
+`revision` follows the [character display contract](chats.md#ep-post-api-v1-chats-chatid-render):
+SHA-256 of the entire exact source byte buffer used to parse this page, not a
+later file read or the display output. It is observation only and does not cover
+group/card/settings changes or native context. It may already be stale when the
+response arrives. Headerless and empty group files hash their actual bytes,
+never the synthetic metadata header supplied to macro evaluation; raw row indexes
+and source files remain unchanged. Existing page/worker bounds still apply,
+without imposing the complete snapshot endpoint's size or row-count limits.
+`headerPresent` reports the actual stored metadata offset, including `false` for
+headerless and empty files. It is never inferred from a partial page or changed
+by the macro evaluator's synthetic header.
 
 <a id="ep-get-api-v1-groups-groupid-chats-chatid-sampling"></a>
 

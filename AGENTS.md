@@ -115,14 +115,17 @@ does not relax the security, persistence, or authorization requirements below.
   aggregate fields are published only when every call reports them.
 - `src/headless/presets.ts` manages revision-checked named Chat Completion/context/instruct/system templates. Presets use native ST directories and bundled defaults; portable snapshots/exports exclude credentials. Selection checks both file and active-config revisions, requires explicit consent for connection changes, and uses the upstream-checked alias table in `preset-mapping.ts`. Template selection must not enable unsupported modes. Update the bundle/Gradle source inputs when changing packaged defaults.
 - `PUT /instruct-mode` changes only the active Instruct enabled switch against the active Instruct revision. `textInstructSettings` advertises the switch used by text-completion assembly; it does not claim complete Instruct compatibility.
-- Provider dispatch is limited to OpenAI Chat Completions and compatible custom
-  endpoints. Other chat wire formats, including Anthropic Messages and Google
-  AI Studio `generateContent`, are unsupported and must fail before dispatch.
-  Image/audio input, image generation, TTS, transcription, translation, and
-  embeddings remain unsupported in Headless. Keep the corresponding capability
-  flags false until they are integrated into managed APIs. Advanced macros, full
-  presets/instruct, group chats, and tool execution remain incomplete; do not
-  mark them supported without implementation and verification.
+- Managed text dispatch supports `openai`, `custom`, `claude`, `makersuite`,
+  `openrouter`, `deepseek`, `xai`, `azure_openai`, `vertexai`, and `perplexity`
+  using source-matched wire formats. `claude` uses Anthropic Messages;
+  `makersuite` and `vertexai` use Google GenerateContent. Provider requests still
+  never follow redirects or replay. This does not imply that every format is
+  supported by the client-tool execution lifecycle: keep `toolCalling` false
+  until every execution flow is implemented and verified. Image/audio input,
+  image generation, TTS, transcription, translation, and embeddings remain
+  unsupported in Headless. Advanced macros, full presets/instruct, group chats,
+  and full tool execution remain incomplete; do not mark them supported without
+  implementation and verification.
 - Group display evaluates each paged row in an independent macro frame within one bounded worker job, sharing character contexts across rows to avoid repeated large payloads. Group transcript display projections are separately advertised as `resources.groupChatRender`; raw messages and indexed views share one snapshot, and display evaluation never writes transcript or variables. Historical speakers still in the catalog retain their authorized scoped rules after leaving the group; missing speakers retain global and preset display and edit rules with a warning for unavailable character-scoped rules.
 - Group prompt preview is separately advertised as `resources.groupChatPreview`.
   It builds the selected member's prompt with group macros and World Info but

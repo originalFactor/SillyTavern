@@ -53,7 +53,7 @@ Read World Info settings and their independent revision, excluding provider sett
 - None.
 
 **RETURN**
-- `200`: Object with settings and revision.
+- `200`: Object with settings and revision, including saved `world_info_budget`, `world_info_budget_cap` and `world_info_overflow_alert` when present. Missing scan budget defaults are 25 percent, no token cap and no overflow alert.
 
 <a id="ep-put-api-v1-world-info-settings"></a>
 
@@ -75,6 +75,8 @@ Replace only World Info settings with revision checking and selected-book valida
 - Required `application/json`
   - `expectedRevision` (string, required)
   - `settings` (object, required): At most 1 MiB. world_info.globalSelect is a name array; world_info.charLore records contain character ID name and extraBooks array. Unknown fields are preserved as supplied.
+  - `settings.world_info_budget` and `settings.world_info_budget_cap` (numbers, optional): Finite values in `0..Number.MAX_SAFE_INTEGER`; fractions are retained. Percentage sets the World Info share of the context; cap `0` disables the additional token cap. These bound World Info activation, not prompt/history trimming.
+  - `settings.world_info_overflow_alert` (boolean, optional): Report a World Info budget overflow as a preparation diagnostic; no browser toast is synthesized.
 
 **RETURN**
 - `200`: Saved settings and revision. Unrelated latest settings are merged.

@@ -165,13 +165,23 @@ an observation. Usage is provider-reported numeric metadata; absent counts must
 remain absent rather than being shown as zero.
 
 When function calling is enabled for an eligible request, the client catalog
-describes available client tools but does not authorize their execution. Only a
-fresh execution claim with `dispatchAuthorized: true` authorizes dispatch of
-that claimed batch. Execute tools locally, then submit one complete ordered
-result set with explicit error flags. Duplicate claims are observation only;
-exact repeated receipts are idempotent. Persist local execution ownership and
-never resume tool execution or provider calls after process restart. Unsupported
-tool proposals are observation data, not executable instructions.
+describes available tools but does not authorize execution. A batch claim binds
+the executor but is not dispatch authorization. For each proposed call, submit
+`POST /generations/{requestId}/tool-batches/{batchId}/calls/attempt` with the
+exact `callId` and a unique `attemptId`; only a fresh response with
+`dispatchAuthorized: true` permits that call to run. Persist one result through
+the matching `calls/result` action, including an explicit error flag. Exact
+retries are idempotent; changed attempts or results conflict. The provider
+conversation continues only after every call has a durable result. Never resume
+tool execution or provider calls after restart. Unsupported proposals remain
+observation data, not executable instructions.
+
+For `TavernHelper.generate` and `generateRaw`, set
+`client_tool_execution: true` alongside a nonempty `tools` catalog to opt into
+the same live batch and per-call attempt/receipt lifecycle; without the flag,
+Helper returns proposals only. The helper invocation remains transient and does
+not commit transcript rows. Source `ToolManager` callback registration is not
+provided.
 
 ### Settings, prompts, presets, macros, regex, and World Info
 
@@ -320,7 +330,7 @@ implicit parity promise.
 4. Add revision-based editing for personas, cards, settings, presets, prompts,
    regex, macro state, and World Info.
 5. Add capability-gated group workflows and client tool batches with durable
-   local execution claims.
+   local execution claims that match the inspected catalog revision.
 6. Add plugin inventory and explicit adapters one runtime at a time. Validate
    adapter coverage and diagnostics before enabling any extension UI.
 7. Add search/import/export/backups only after the V1 API gains the required

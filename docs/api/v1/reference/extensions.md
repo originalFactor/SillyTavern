@@ -1,22 +1,44 @@
 # Extensions
 
-## Upstream model and client host
+## Upstream model and server host
 
 Upstream does **not** generate preference fields from a schema. Its extension
 loader reads `manifest.json`, loads `js`/`css`, and lets extension JavaScript
 render HTML templates, populate values, register handlers and save settings.
 The upstream `extensions.js` template helpers and Caption/Memory settings
-modules are the authorities for this model. The client follows that model,
+modules are the authorities for this model. The server host follows that model,
 not a new inferred-form protocol.
 
 `client/` offers an explicitly loaded **Extension interface**, plus the existing
 Advanced JSON editor. Selecting an extension does not execute scripts. The
-interface runs in an opaque-origin `sandbox="allow-scripts"` iframe. The parent
-owns authentication and forwards revision-checked patches to the selected
+extension JavaScript runs inside a connection-owned QuickJS WASM VM in a server
+worker, with a virtual DOM. The client iframe contains only a trusted renderer;
+it receives inert HTML/CSS and returns browser input, layout and resize facts.
+The client authenticates `/api/v1/extensions/runtime/ws` with a first-frame
+capability, never a token in a URL. The server parent owns authentication and forwards revision-checked patches to the selected
 extension's settings endpoint, plus named World Info reads, World Info settings/catalog snapshots, installed extension identities, Persona catalog reads,
 revision-checked Persona selection and read-only preset/regex snapshots. Reasoning parsing receives four scalar
 settings switches through the parent.
-Capabilities/tokens never enter the frame.
+Capabilities/tokens never enter the guest VM or projection iframe.
+
+### Typed client-operation IPC
+
+Server-initiated page operations use a versioned, allowlisted envelope. The
+current catalog contains `initAuthorsNote`, `printMessages`, and
+`setSendButtonsEnabled`. Each `client-request` includes `version: 1`,
+`operationId`, monotonic `sequence`, `ownerId`, `executionId`, `surfaceEpoch`,
+`grantRevision`, a bounded `deadlineMs`, and the selected conversation when
+required. `payload` is operation-specific; `setSendButtonsEnabled` accepts only
+`{ enabled: boolean }`.
+
+The client replies with `type: operation-receipt`, repeating the exact operation
+identity and returning one terminal status: `applied`, `rejected`, `stale`,
+`cancelled`, or `unknown`. Observations are bounded and immutable after server
+validation. Unknown, duplicate, malformed, out-of-order, foreign-owner, or
+stale-epoch receipts are not retried and close the connection. Pending client
+operations are limited to 16; frames are limited to 2 MiB and observations to
+512 KiB. Disconnects abort pending operations. This catalog is an IPC foundation,
+not full source DOM or JS-Slash-Runner parity.
 
 The host provides jQuery, Handlebars, DOMPurify, `SillyTavern.getContext[Async]`,
 `extensionSettings` / `extension_settings`, setting save helpers, template
@@ -24,14 +46,26 @@ helpers, and local APP_READY / EXTENSION_SETTINGS_LOADED events. Both the contex
 and the limited `/script.js` / `/scripts/extensions.js` module shims expose these
 helpers. Templates are sanitized before insertion. The extension owns all field
 binding and layout. Its local modules are parsed and rewritten into a bounded
-import-map snapshot; the backend never imports or executes those modules.
+module snapshot, evaluated only inside the server WASM guest. Node's native
+module loader never evaluates extension code. Synchronous layout reads wait in
+the worker's shared mailbox while the server handles the asynchronous browser
+reply; the server event loop and browser UI thread remain available.
+
+The Next.js projection opts into content-keyed snapshot references. Repeated
+browser requests against the same applied DOM carry a `snapshotRef` instead of
+another HTML/CSS copy; a DOM change sends the full snapshot again. Other clients
+can omit `snapshotReferences` in their initial `open` frame and continue
+receiving full snapshots with every browser request. A client that opts in must
+apply a full snapshot before replying and echo its `snapshotKey`, or confirm a
+referenced key is already applied before returning the browser result.
 
 This is **not full browser-extension compatibility**. Missing modules/exports and
 host APIs produce diagnostics. Cross-extension dependencies/templates, network,
-remote resources, computed imports, browser storage, host chat/state,
+remote resources, computed imports, persistent browser storage, mutable host chat/state,
 generation and tools are not provided. Relative CSS/image/font resources are not
-packaged; inline CSS and data/blob images work. `import.meta.url` is a blob URL,
-not an asset server. HTML-only `ui` documents are sanitized and do not execute
+packaged; inline CSS and permitted data images work. Blob URLs live inside the
+guest and are not executable client assets. `import.meta.url` is a virtual
+`https://extension.invalid/` module identity, not an asset server. HTML-only `ui` documents are sanitized and do not execute
 inline scripts; interactive logic belongs in declared `js` modules. The minimal
 host has `extensions_settings`, `extensions_settings2` and a per-extension
 `<directory>_container` (non-word directory characters become `_`), not the full
@@ -51,8 +85,67 @@ types/roles, system-message types, role lookup, parity/occurrence helpers and
 memoized lazy fields. Avatar constants remain identifiers only; no upstream
 image routes are served. These exports do not imply a native chat binding.
 
-CSP blocks frame network/subresources. The client response CSP also constrains
+CSP blocks projection frame network/subresources. The client response CSP also constrains
 frame navigation; preserve both policies when embedding the host elsewhere.
+
+References below to frame-local API state describe the isolated server VM's
+state. Reloading or closing the client projection destroys that VM. The client
+has no upstream API emulation directory or extension module loader. The optional
+real-browser suite loads an unmodified checkout using `JS_SLASH_RUNNER_DIR`;
+its resource snapshots are fixtures and it never dispatches provider requests.
+Passing a settings panel checkpoint alone does not establish iframe script,
+generation, mutation or complete extension compatibility.
+
+### JS-Slash-Runner acceptance target
+
+The minimum target is the unmodified Tavern Helper extension, not a synthetic
+extension with similar imports. The inspected checkout is
+`n0vi028/JS-Slash-Runner` commit `39b13a5e797303cb0fc352553988b60be1208653`,
+manifest version 4.12.2. Its committed `dist/index.js` is used directly; no
+extension build, source patch or dependency installation is required.
+
+Run `pnpm build`, then set `NODE_OPTIONS=--experimental-vm-modules`,
+`EXTENSION_BROWSER_TEST=1`, `CHROME_BIN` to the installed Chrome executable,
+and `JS_SLASH_RUNNER_DIR` to that checkout. Run:
+
+```sh
+pnpm exec jest --config tests/jest.config.json --runInBand api-v1-extension-browser.test.js
+```
+
+The browser suite checks real projection input, synchronous parent/child layout
+and resize callback identity. It also loads the unmodified extension settings
+panel and runs an enabled saved script through its own loader in both `srcdoc`
+and Blob modes. Resource snapshots are fixtures, including no selected chat;
+these tests do not dispatch provider requests.
+
+Virtual iframes have separate QuickJS contexts and DOMs within the same server
+WASM runtime. Guest references provide `parent`, `top`, `frameElement`, parent
+jQuery and Tavern Helper bindings without exposing Node objects. Inline classic
+and module scripts, plus registered script Blob URLs, execute on the server.
+The specific Vue runtime, Vue Router and Tavern Helper logging URLs used by the
+inspected loader resolve to packaged resources; no CDN request is made. Unknown
+remote scripts/imports fail explicitly. Removal or navigation dispatches
+`pagehide` and clears child timers. Limits are 64 cumulative child contexts per
+connection, nesting depth 16, 128 MiB WASM memory and five seconds per execution
+turn (15 seconds for startup); waiting for browser layout does not consume the
+remaining execution budget. Closing the interface terminates the worker.
+
+Snapshots contain recursive `frames: [{ node, snapshot }]` records. Script nodes
+and iframe `src`/`srcdoc` sources are removed before transmission. The client
+projects each child into a shadow DOM container and relays its events/layout;
+it does not create executable child frames. This supports hidden script frames
+but does not reproduce native iframe viewport, navigation, document stylesheet
+selectors or complete browser layout semantics.
+
+**Tavern Helper compatibility is not complete.** Message HTML rendering, legacy
+fetch endpoints and mutable chat/card/preset/World Info APIs still require
+adapters and acceptance tests. The exact update-manifest request used by the
+inspected extension returns its installed version locally; it performs no
+upstream update check. The official manifest selects the native `tavern_helper`
+settings namespace independently of the installation folder; an explicit
+`settings_namespace` overrides it. Undeclared settings keys fail visibly.
+Settings persistence and other mutations still need acceptance against the
+actual extension and managed backend before claiming complete compatibility.
 Only extension-scoped redacted settings, requested World Info books, registered
 Persona IDs/names/current selection and the reasoning parsing switches enter the
 frame. Settings containing
@@ -108,24 +201,27 @@ transports, recursive submodules or Git LFS downloads are allowed.
 
 ### POST /api/v1/package-management/bulk
 
-Body: `{ action:'upgrade'|'remove', packages:[{kind,name}], expectedRevision,
+Body: `{ action:'upgrade'|'reinstall'|'remove', packages:[{kind,name}], expectedRevision,
 confirmTrust:true }`. Select **1–32 distinct packages**. Upgrade uses the managed
-repository URL; it does not run the old checkout's Git config or reuse its remote,
-branch hooks, filters, worktree or local modifications. An upgrade replaces local
-file edits, so review the inspected inventory before confirming.
+repository URL and recorded branch. Reinstall is an explicit recovery action:
+it is a no-op when the recorded branch is already at its fetched remote head;
+otherwise it replaces files from the remote default branch and records it.
+Legacy packages without a recorded branch adopt the remote default only through
+explicit reinstall. These actions do not reuse checkout Git config, hooks, filters,
+worktree or local modifications.
 
-Both mutations return `{ results:[{kind,name,ok,message}], restartRequired }`.
+Both mutation routes return `{ results:[{kind,name,ok,message}], restartRequired,
+revision }`. `revision` is null if the final inventory cannot be inspected; reload
+and inspect state before another action, and never retry based on that null.
 A valid batch processes items sequentially and retains earlier successes when a
 later item fails. Results stay in request order. Admission errors (disabled,
 unauthorized, invalid body, stale revision, another management batch or an active
-generation) fail the whole request before item processing. Concurrent mutations
-are rejected, not queued. Git preparation has a 20-second per-item deadline and
-a 90-second overall batch deadline; remaining items become explicit
-`ok:false` / not-attempted results. Inventory reads wait for the current batch.
-No automatic retries or provider/generation replays occur. On lost transport or
-process interruption, explicitly reload inventory and inspect filesystem state
-before deciding on another action. These mutations do not have caller-key
-idempotency; do not replay a timed-out request.
+generation) fail before item processing. Concurrent mutations reject; inventory
+reads wait for the current batch. Git preparation has a 20-second per-item deadline
+and a 90-second overall batch deadline; remaining items become explicit `ok:false`
+/ not-attempted results. No automatic retries or caller-key idempotency exist.
+After a lost response or process interruption, inspect inventory before another
+action; never replay a timed-out mutation.
 
 Repositories are cloned shallow and bare into fresh hidden staging storage with
 system/global Git configuration disabled. Only validated regular Git blobs are
@@ -235,19 +331,41 @@ Tavern Helper or upstream frontend compatibility.
 `saveChat`. Context aliases use the same functions, except that
 `getContext().saveChat` points to `saveChatConditional`, matching upstream's
 conditional character/group dispatcher rather than its raw character-only save.
-These are guarded entry points, not implemented transcript persistence: every
-call rejects because the complete mutable upstream chat state and its save
-lifecycle are not bound. `saveMetadata` delegates to `saveChatConditional` as in
-upstream. Importing these functions or creating a debounced callback is safe;
-calling them never reports a successful save, reads supplied snapshot/options,
-falls back to settings persistence, redraws the view or sends a backend request.
-The native paged transcript must not be used as a replacement full-chat snapshot.
-The existing synchronous `saveMetadataDebounced` restriction remains in place.
+In approved data-enabled browser realms, these persist the complete selected
+snapshot through the revision-bound `chat.save` operation. Conditional saving
+supports character and attached group conversations; raw `saveChat` remains
+character-only and accepts explicit rows. `saveMetadata` delegates to
+`saveChatConditional` as upstream. Pending conditional saves serialize with a
+one-second wait limit; errors and timeouts reject without replay. Variable effects
+flush before metadata capture. Equal snapshots preserve bytes/mtime and return
+no value; actual writes retire the realm before successful caller continuation,
+even with live-chat consent. See the [snapshot contract](tavern-helper.md#source-browser-explicit-snapshot-saves).
+Unbound/no-data hosts reject before sending requests or inspecting supplied
+options. Importing these functions or creating a debounced callback is safe.
+The native paged transcript must never stand in for the complete snapshot.
+Mutable source chat globals and upstream IndexedDB caches remain unsupported.
+
+Source `script.js.saveChatDebounced()` returns no value and coalesces trailing
+calls for one second. The callback uses the latest full snapshot only while its
+original owner is selected. `cancelDebouncedChatSave()` clears pending work;
+an explicit conditional save and pagehide/freeze also clear it. These do not
+cancel already admitted writes. Delayed failures are diagnosed without retry.
+Unbound/no-data hosts reject scheduling synchronously before creating a timer;
+cancellation is harmless when nothing is scheduled.
+
+`extensions.js.saveMetadataDebounced()` and the context alias use an independent
+one-second trailing timer, resolving the current context's `saveMetadata` callback
+when it fires. This saves the full owner-bound snapshot, not just variables.
+`extensions.js.cancelDebouncedMetadataSave()` cancels only this timer; explicit
+conditional saves leave it pending. `clearChat`, pagehide and freeze clear both
+save timers without aborting admitted writes. Metadata timers retain the same
+ownership guards and failure diagnostics; automatic macro-variable CAS flushing
+remains independent of transcript-save scheduling.
 
 The script module also links the native-operation entry points required by
 Tavern Helper without granting their unavailable lifecycles. Synchronous guards
 cover `saveCharacterDebounced`, `getThumbnailUrl`, `getCharacterCardFields`,
-`messageFormatting`, `addOneMessage`,
+`getCharacterCardFieldsLazy`, `messageFormatting`, `addOneMessage`,
 `reloadMarkdownProcessor`, `showSwipeButtons`, `setGenerationProgress`,
 `setUserName` and `scrollChatToBottom`. Async guards cover `clearChat`,
 `reloadCurrentChat`, `deleteCharacter`, `getCharacters`, `getOneCharacter`,
@@ -259,6 +377,10 @@ not trigger an unrelated native Save button or settings write. Existing native
 redraw/send-lock adapters remain separate. Native chat/card snapshots retain
 their documented read-only semantics. Temporary prompt injection uses the
 scoped registry and explicit submission capture described below.
+
+In the separately approved Tavern Helper browser, `reloadCurrentChat()` is
+available with data access for a nonempty idle character or group chat. It
+rereads the approved transcript and emits chat events, unlike `printMessages()`.
 
 `substituteParams` and deprecated `substituteParamsExtended` support a local
 literal-only projection. Falsey input returns `''`; other non-strings are
@@ -282,11 +404,11 @@ and unknown indices; they reject before the catalog is initialized.
 
 `stopGeneration` implements only upstream's no-active-processor/controller
 branch: it emits `GENERATION_STOPPED` on the frame-local event emitter and
-returns `false`. It never sends native cancellation, clears UI locks,
-acknowledges a journal outcome or fabricates a successful stop. Async listeners
-follow the existing frame emitter ordering/error diagnostics. The corresponding
-context function is the same reference. Native provider work remains available
-only through the client's separate explicit generation/cancellation flow.
+returns `false`. The notification also cancels independently approved source raw
+calls listening for that event; it does not acquire Helper controllers, clear UI
+locks, acknowledge journal outcomes or fabricate a successful main stop. Async
+listeners follow the existing frame emitter ordering/error diagnostics. Other
+native work requires its explicit generation/cancellation flow.
 
 `/script.js:deactivateSendButtons` and `activateSendButtons` have matching
 `getContext()` aliases. In a conversation-bound host, they return promises that
@@ -304,38 +426,164 @@ visibility or `body.dataset.generating`, grant generation
 authority, cancel work, acknowledge outcomes or persist anything.
 
 `/script.js:cleanUpMessage` supports object and legacy positional arguments for
-the isolated Chat Completion settings-frame path. Callers must pass an explicit
-`stoppingStrings` array; both complete and partial suffixes follow source order.
-The function then applies the detached authorized regex rules and source newline,
-invisible-whitespace, end-marker, Markdown, sentence and space cleanup. It rejects
-unbound character/group/chat state, other APIs, default generation stopping state,
-required name stripping and prompt-bias macro expansion. Name-display switches
-must permit the requested path; setting `trimNames:false` alone does not disable
-the upstream unconditional character-name stripping. Missing configuration is
-reported when queried. No prompt-reasoning instance can be admitted in this
-settings frame, so space trimming uses the upstream no-instance branch.
+Chat Completion text. Explicit `stoppingStrings` arrays retain complete and
+partial suffix removal in source order. The function then applies authorized
+regex rules and source newline, invisible-whitespace, end-marker, Markdown,
+sentence and space cleanup. Approved data-enabled browser realms additionally
+bind the inspected configured prompt bias and canonical character/user names:
+bias expands before stops and regex; continue/impersonate suppress it; wrong-name
+responses are removed and configured name prefixes stripped in source order.
+`trimNames:false` does not disable unconditional character-name stripping.
+Omitted stops use the inspected custom-stop JSON, filtering empty/non-string
+entries and expanding enabled macros once per remaining entry. Invalid JSON or
+non-array settings retain the source empty-list behavior; failed macro bindings
+still reject. Explicit empty arrays skip that evaluation. Variable effects use
+the existing owner-bound CAS queue, without transcript writes or generation
+authority. Permanent strings precede realm-local ephemeral strings; only enabled
+permanent strings expand macros. `power-user.js` exports `getCustomStoppingStrings`,
+`addEphemeralStoppingString` and `flushEphemeralStoppingStrings`; `/script.js`
+exports the Chat Completion branch of `getStoppingStrings`. Positive limits slice
+only after all permanent macros evaluate. Ephemeral insertion is exact-deduplicated,
+accepts empty strings and is bounded to 128 entries/64 KiB UTF-8 per realm. Returned
+arrays are detached. Managed Helper generation captures those strings after its
+request listeners and applicable active-preset per-request filters, includes them in its journal identity,
+and applies them to provider stops and streamed cleanup without macro expansion.
+Only the last stop-button-bound call clears the shared ephemeral list on success,
+failure or cancellation; silent calls and pre-conversion failures do not clear it.
+Groups and other APIs reject. Legacy/no-data settings frames still require
+explicit stops and reject required name stripping or prompt-bias expansion.
+Missing configuration is reported when queried. No prompt-reasoning instance
+can be admitted in these frames, so space trimming uses the source no-instance
+branch rather than a native worker's prefix.
 
-`/script.js:baseChatReplace` preprocesses literal card text with the source order:
-optional newline collapse followed by carriage-return removal, without trimming
-or applying message-output regex. Empty strings and non-string values pass
-through unchanged. Curly macros and legacy `<USER>`, `<BOT>`, `<CHAR>`,
-`<CHARIFNOTGROUP>` and `<GROUP>` aliases reject because the native macro context
-is not bound; name overrides do not bypass that check.
+`/script.js:createRawPrompt` constructs the source Chat Completion message array
+synchronously. Strings trim into one user row; array inputs and their existing
+message objects mutate in place. Macro effects evaluate prefill first, original
+rows in order, then the optional system text, although system is prepended and
+nonempty expanded prefill is appended as an assistant row. Names and opaque
+message fields are retained. An empty array without truthy system text rejects
+before macros; string whitespace still produces an empty user row. Chat Completion
+ignores the Instruct and quiet-to-loud arguments. Approved browser macro effects
+use the existing owner-bound CAS queue; legacy/no-data realms support literals
+but reject unbound macros. Construction grants no dispatch authority. Other APIs
+remain unsupported. This does not change Helper `generateRaw`'s managed input contract.
+
+With independent data and generation approval, `/script.js` and
+`SillyTavern.getContext()` also expose source `generateRawData` and `generateRaw`,
+distinct from `TavernHelper.generateRaw`. Both use that synchronous constructor,
+then await mutable `chat_completion_prompt_ready` and `chat_completion_settings_ready`
+callbacks before one journaled, non-streaming Chat Completion request. They do not
+assemble card/history/World Info or emit Helper generation lifecycle events.
+`generateRawData` returns the provider's actual bounded response envelope, including
+opaque fields, after credential redaction; no response envelope is synthesized.
+`generateRaw` additionally awaits source output cleanup with its `trimNames` option.
+Prompt/settings listeners and output cleanup flush their local/global macro effects
+before acknowledgement. Those saves bind the live source invocation and callback;
+only its own running chat admission can admit local variables. Other admissions,
+stale revisions, changed rendered approval, cancellation and late callbacks remain
+fenced. Duplicate durable save receipts are observation-only, never macro replay.
+The same scoped drain covers Helper request/filter, started/settings, streamed
+token and successful completion callbacks. Native macro publication advances a
+callback epoch; the next callback refreshes variables, while consecutive events
+in that stream frame reuse the current documents. Bound chat saves also update
+the live native worker's variables, so later output cleanup cannot overwrite
+listener changes with an older in-memory document.
+A JSON schema instead returns the source JSON-extraction string without cleanup,
+including its `returnInvalid` behavior. Both object and legacy positional raw
+arguments are available. Source main-stop events cancel these calls without taking
+ownership of Helper calls; source raw calls do not flush ephemeral stopping strings.
+Successful calls are quiet (`committed:false`) and retain their exact result in
+the journal for observation-only recovery. Failed cleanup, malformed replies,
+unexpected SSE and post-dispatch uncertainty never authorize automatic replay.
+Text completion and group raw selection remain unbound.
+
+Source `/script.js` and context `generateQuietPrompt` are independently bound for
+text-only character Chat Completion. They accept source object options and legacy
+positional arguments, assemble the current card, Persona, history and World Info,
+and await source quiet started/after-commands plus mutable prompt/settings events.
+No user or assistant transcript row is appended. Quiet instruction macros run
+before fields and lore; their published variables refresh the next browser
+callback. `skipWIAN` omits depth/outlet lore additions, not the scanner's normal
+lore, examples, Persona or author note. Temporary response length never changes
+saved provider settings; group, text-completion and non-null image inputs reject.
+Non-schema output retains both source cleanup passes and the intervening
+reasoning regex, including macro effects; sentence trimming and configured
+reasoning removal follow source unblocking. Schema output skips those cleanup
+passes while retaining the wrapper options. Empty strings are valid. Quiet
+unblocking clears ephemeral stops without taking Helper ownership; pre-dispatch
+listener failure, cancellation and restored observation do not silently run
+cleanup. Final strings are durable, quiet and observation-only, with no replay.
+
+`/script.js:baseChatReplace` preprocesses card text in source order: macro
+substitution with recursive card-field replacement disabled, optional newline
+collapse, then carriage-return removal. It does not trim or apply output regex.
+Empty strings and non-string values pass through unchanged. Approved data-enabled
+browser realms honor name overrides, including empty names, through the source
+macro engine. Unbound legacy/no-data realms reject curly macros and legacy
+`<USER>`, `<BOT>`, `<CHAR>`, `<CHARIFNOTGROUP>` and `<GROUP>` aliases; name
+overrides do not bypass that check.
+
+Browser `{{isMobile}}` and `/is-mobile` use the same parsed user-agent predicate
+as `/scripts/RossAscends-mods.js:isMobile`, including tablet detection, rather
+than the native macro context's mobile default. The Slash command runs through
+the existing owner-bound browser callback bridge, not server-side detection.
+
+Browser `/popup` uses the approved realm's actual modal through the same callback
+bridge. Body and optional header HTML are sanitized; scrolling, size, transparency,
+button labels and tooltips apply to that modal. Its default pipe is the original
+input text, not the sanitized DOM. `result=true` returns the clicked numeric
+result (`1`/`0`); Escape returns an empty pipe. This browser command grants no
+native transcript write or provider execution authority.
+
+Browser `/input` (alias `/prompt`) opens an actual INPUT modal and returns its
+text, or an empty pipe for cancel/Escape. Empty accepted input is a success,
+not cancellation. Only the selected `onSuccess`/`onCancel` branch runs, accepts
+a genuine owner-bound Slash closure, and is awaited before the pipe resumes.
+`/buttons` resolves labels from chat variables before global variables, then
+literal JSON. Single selection returns its label; multiple selection returns
+a JSON array in toggle insertion order, or `[]` for cancel/Escape. These dialogs
+remain inside the approved browser realm and do not authorize native writes.
+
+Popup result controls support numeric/null `data-result` and custom
+`data-result-event` events. Input autofocus and Enter completion use the inspected
+`power_user.send_on_enter` preference: disabled, device-dependent AUTO, or enabled.
+Absent saved preferences retain the source AUTO default without saving it.
+Text input requires that preference; multiline input additionally requires Ctrl.
+Alt/Shift+Enter does not complete a modal. Focused controls in an inactive modal
+cannot complete it, and close vetoes keep the modal usable.
+
+Approved data-enabled browser realms also bind `getCharacterCardFields` and
+`getCharacterCardFieldsLazy` to the inspected canonical catalog and chat metadata.
+The eager call evaluates all twelve source fields in source order, including
+first and alternate greetings on every call; the lazy call evaluates and caches
+each field only on first access. Fields trim before `baseChatReplace`, except
+the literal version. Chat system/scenario/example overrides use source truthy
+fallbacks; inspected prompt/PHI preferences suppress their disabled fields.
+An explicit `chid` reads that card without changing the selected macro names.
+Persona uses its current approved browser binding at first evaluation. Missing
+cards retain the Persona and source empty/undefined field results. Variable
+effects share the owner-bound CAS queue, including chat-header variable saves;
+neither message rows nor cards are changed.
+Group card merging is not bound and rejects instead of returning partial fields.
+Legacy/no-data realms retain guards for both entry points.
+
 `/script.js:parseMesExamples` preserves the source case-sensitive initial
 `<START>` check, case-insensitive block splitting, empty blocks and trailing
 newlines. It uses `<START>\n` headings for OpenAI or an explicit Instruct argument,
 and the captured context example separator otherwise. Parsing leaves macros in
-example bodies untouched. A separator requiring macro substitution rejects even
-when its heading would be ignored, matching the source dependency order. Missing
-settings and changed API snapshots also reject. These local formatting helpers
-do not enable text-completion dispatch or Instruct generation.
+example bodies untouched. Data-enabled browser realms expand the separator
+exactly once, including effects, even when the heading would ignore it. Unbound
+realms reject separators requiring macro substitution. Missing settings and
+changed API snapshots also reject. These local formatting helpers do not enable
+text-completion dispatch or Instruct generation.
 
 The parent-only `script.cleanupSettings` read uses the existing `/settings` GET.
 It memoizes success/failure, rechecks abort/session identity after awaits and
-projects only the API kind, six boolean cleanup switches, prompt-bias presence
-and the optional context example separator. The native bias and separator must
-each be strings of at most 64 KiB UTF-8; the bias text, context story template and
-surrounding settings never enter the frame. `/script.js` imports initialize this snapshot
+projects only the API kind, boolean cleanup/custom-stop switches, prompt-bias
+presence, optional context example separator and custom-stop JSON string. Bias,
+separator and custom-stop strings are each bounded to 64 KiB UTF-8. Bias text is
+bound separately only by approved browser macro snapshots; context story templates,
+provider credentials and surrounding settings are not included. `/script.js` imports initialize this snapshot
 and the regex adapter within the four-operation startup batches. Pure
 `power-user.js:collapseNewlines`, `power-user.js:fixMarkdown` (including display
 mode) and `utils.js:trimToEndSentence` are separately available without native
@@ -348,9 +596,13 @@ once/removal, late APP_READY/APP_INITIALIZED listeners, common pure utilities,
 locale translation additions, local image inspection/conversion, condition
 waiting, and TEXT/CONFIRM/INPUT/DISPLAY dialogs within the frame. Dialogs support
 custom buttons (including action-only buttons), checkbox/text/textarea/number
-inputs, input result maps, close vetoes and lifecycle callbacks. `Popup.show.input`
-normalizes cancellation to null. CROP, upstream popup styling/animation, full
-keyboard/focus behavior and forced close of blocking dialogs remain unsupported.
+inputs, input result maps, close vetoes and lifecycle callbacks. Blocking dialogs
+retain single Escape presses; two presses within 500 ms open a separate force-close
+confirmation. Confirmation cancels the original through its normal `onClosing`
+hook; vetoes still apply. Cancelling the confirmation leaves the original open,
+and ordinary completion dismisses an outstanding confirmation without replacing
+the original `onClose` callback. `Popup.show.input` normalizes cancellation to null.
+CROP and upstream popup styling/animation remain unsupported.
 
 `Prompt` and `PromptCollection` retain upstream defaults, instance checks,
 identifier lookup and positional overrides. Slash command descriptors, argument
@@ -363,9 +615,9 @@ implemented. The SSE module decodes UTF-8 byte streams into completed
 discarded. Smooth-streaming animation/settings are not exposed.
 
 The tokenizer adapter exports `guesstimate`, `getTokenCount` and
-`getTokenCountAsync`. Counts are local estimates: `Math.ceil(text.length / 3.35)`
-using JavaScript UTF-16 string length, deliberately not upstream's UTF-8 byte
-length. Empty/non-string inputs return zero; the count helpers add optional finite
+`getTokenCountAsync`. Counts are local estimates: `Math.ceil(UTF8 byte length / 3.35)`,
+matching upstream's UTF-8 byte guesstimate fallback, not a model tokenizer.
+Empty/non-string inputs return zero; the count helpers add optional finite
 numeric padding to nonempty strings (default zero). The async helper returns a
 Promise of the same count. `CHARACTERS_PER_TOKEN_RATIO` and the legacy
 `BYTES_PER_TOKEN` alias are both 3.35. Both count helpers are also available from
@@ -648,9 +900,9 @@ preparation or generation.
 `ChatCompletion`, `TokenHandler` and `IdentifierNotFoundError` interfaces. Local
 collection identity, order, shallow chat projection, explicit flattening, tool
 metadata reconstruction, system-message squashing and budget bookkeeping follow
-upstream behavior. Default message counts approximate the UTF-16 length of the
-serialized message object (`ceil(JSON.stringify(message).length / 3.35)`), using
-the same local estimator as `tokenizers.js`. These counts are not model tokens or
+upstream behavior. Default message counts approximate the UTF-8 byte length of the
+serialized message object (`ceil(UTF8 byte length of JSON.stringify(message) / 3.35)`),
+using the same local estimator as `tokenizers.js`. These counts are not model tokens or
 provider usage, and do not change native prompt packing or generation. Custom
 `TokenHandler` instances use the caller's supplied async counter.
 
