@@ -46,17 +46,23 @@ export function createExtensionSendButtons(changed: (disabled: boolean) => void)
 
 // Parent-only lifecycle for printMessages. A successful read is not a successful
 // render: React must acknowledge the exact ticket after committing its DOM.
-export function createExtensionChatPrinter<T>(host: {
-  read: (signal: AbortSignal) => Promise<T>;
-  publish: (page: T, ticket: object) => void;
-  scroll: () => void;
-}) {
-  type Pending = { ticket: object; controller: AbortController; finish: (error?: Error) => void; signal?: AbortSignal };
+export type ExtensionChatPrinter<Request = undefined> = {
+  printMessages(signal?: AbortSignal, context?: Request): Promise<void>;
+  committed(ticket: object): void;
+  cancel(message?: string): void;
+  dispose(): void;
+};
+export function createExtensionChatPrinter<T, Request = undefined>(host: {
+  read: (signal: AbortSignal, request: Request | undefined) => Promise<T>;
+  publish: (page: T, ticket: object, request: Request | undefined) => void;
+  scroll: (request: Request | undefined) => void;
+}): ExtensionChatPrinter<Request> {
+  type Pending = { ticket: object; controller: AbortController; finish: (error?: Error) => void; signal?: AbortSignal; context?: Request };
   let pending: Pending | undefined;
   let disposed = false;
   const cancel = (message = "The transcript view changed before printMessages completed.") => pending?.finish(Error(message));
   return {
-    printMessages(signal?: AbortSignal): Promise<void> {
+    printMessages(signal?: AbortSignal, context?: Request): Promise<void> {
       if (disposed || signal?.aborted) return Promise.reject(Error("The chat renderer was replaced or aborted."));
       if (pending) return Promise.reject(Error("printMessages is already in progress."));
       return new Promise<void>((resolve, reject) => {
@@ -64,7 +70,7 @@ export function createExtensionChatPrinter<T>(host: {
         const abort = () => request.finish(Error("The extension session was replaced or aborted."));
         const timer = setTimeout(() => request.finish(Error("printMessages timed out before the transcript was rendered.")), 25_000);
         const request: Pending = {
-          ticket: {}, controller, signal,
+          ticket: {}, controller, signal, context,
           finish(error) {
             if (pending !== request) return;
             pending = undefined;
@@ -77,9 +83,9 @@ export function createExtensionChatPrinter<T>(host: {
         signal?.addEventListener("abort", abort, { once: true });
         void (async () => {
           try {
-            const page = await host.read(controller.signal);
+            const page = await host.read(controller.signal, context);
             if (pending !== request || controller.signal.aborted) return;
-            host.publish(page, request.ticket);
+            host.publish(page, request.ticket, context);
           } catch (cause) { request.finish(cause instanceof Error ? cause : Error("Unable to render the transcript.")); }
         })();
       });
@@ -88,7 +94,7 @@ export function createExtensionChatPrinter<T>(host: {
       const request = pending;
       if (!request || request.ticket !== ticket) return;
       if (disposed || request.signal?.aborted) { request.finish(Error("The chat renderer was replaced or aborted.")); return; }
-      try { host.scroll(); request.finish(); }
+      try { host.scroll(request.context); request.finish(); }
       catch (cause) { request.finish(cause instanceof Error ? cause : Error("Unable to scroll the transcript.")); }
     },
     cancel,

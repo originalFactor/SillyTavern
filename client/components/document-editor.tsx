@@ -37,38 +37,49 @@ export function PromptFields({ value, change, disabled }: { value: Data; change:
   })}</div>;
 }
 
-type Props = { title: string; path: string; keys: readonly string[]; help?: string; limit?: number; regex?: boolean; prompts?: boolean; readOnly?: boolean; method?: "PUT" | "PATCH"; revision?: boolean; onDirtyChange?: (dirty: boolean) => void; children?: ReactNode };
+type Props = { title: string; path: string; keys: readonly string[]; help?: string; limit?: number; regex?: boolean; prompts?: boolean; readOnly?: boolean; method?: "PUT" | "PATCH"; revision?: boolean; validateBeforeSave?: (draft: Data, signal: AbortSignal) => Promise<unknown>; renderSnapshot?: (snapshot: Data) => ReactNode; onDirtyChange?: (dirty: boolean) => void; children?: ReactNode };
 
-export function DocumentEditor({ title, path, keys, help, limit = 1_048_576, regex = false, prompts = false, readOnly = false, method = "PUT", revision = true, onDirtyChange, children }: Props) {
+export function DocumentEditor({ title, path, keys, help, limit = 1_048_576, regex = false, prompts = false, readOnly = false, method = "PUT", revision = true, validateBeforeSave, renderSnapshot, onDirtyChange, children }: Props) {
   const { t } = useI18n();
   const [api] = useState(createApiClient);
   const [document, setDocument] = useState<Data | null>(null), [text, setText] = useState("{}"), [baseline, setBaseline] = useState("{}");
   const [busy, setBusy] = useState(false), [error, setError] = useState<NoticeError>(""), [message, setMessage] = useState("");
   const [grant, setGrant] = useState(false);
   const input = useRef<HTMLInputElement>(null);
+  const saveRequest = useRef<AbortController | null>(null);
+  const currentDraft = useRef({ path, text, readOnly });
+  currentDraft.current = { path, text, readOnly };
   const dirty = text !== baseline, discard = useDraftGuard(dirty, onDirtyChange);
   const apply = (next: Data) => { const value = pretty(editableDocument(next, keys)); setDocument(next); setText(value); setBaseline(value); setGrant(false); };
   useEffect(() => {
     const controller = new AbortController(); setBusy(true); setDocument(null); setError("");
     api<Data>(path, { signal: controller.signal }).then(next => { if (!controller.signal.aborted) apply(next); }).catch(e => { if (!controller.signal.aborted) setError(messageOf(e)); }).finally(() => { if (!controller.signal.aborted) setBusy(false); });
-    return () => controller.abort();
+    return () => { controller.abort(); saveRequest.current?.abort(); };
     // Editors are keyed by resource path; field ownership does not change in place.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [path]);
   const reload = async () => { if (!discard()) return; setBusy(true); setError(""); setMessage(""); try { apply(await api<Data>(path)); } catch (e) { setError(messageOf(e)); } finally { setBusy(false); } };
   const save = async () => {
-    if (!document) return; setBusy(true); setError(""); setMessage("");
+    if (!document || busy || readOnly) return;
+    const controller = new AbortController();
+    saveRequest.current = controller;
+    const isCurrent = () => !controller.signal.aborted && currentDraft.current.path === path && currentDraft.current.text === text && !currentDraft.current.readOnly;
+    setBusy(true); setError(""); setMessage("");
     try {
       const draft = objectJson(text, limit);
       const body = revision ? revisionBody(document, draft, keys) : draft.settings;
       if (regex && grant) body.confirmScopeChanges = true;
-      const next = await api<Data>(path, { method, body: JSON.stringify(body) }); apply(next); setMessage("Saved.");
-    } catch (e) { setError({ detail: messageOf(e), hint: "Draft retained. Inspect current server state before retrying; no automatic overwrite was attempted." }); }
-    finally { setBusy(false); }
+      if (validateBeforeSave) await validateBeforeSave(draft, controller.signal);
+      if (!isCurrent()) return;
+      const next = await api<Data>(path, { method, body: JSON.stringify(body), signal: controller.signal });
+      if (isCurrent()) { apply(next); setMessage("Saved."); }
+    } catch (e) { if (isCurrent()) setError({ detail: messageOf(e), hint: "Draft retained. Inspect current server state before retrying; no automatic overwrite was attempted." }); }
+    finally { if (saveRequest.current === controller) { saveRequest.current = null; if (!controller.signal.aborted) setBusy(false); } }
   };
   let value: Data | null = null; try { value = objectJson(text, limit); } catch { /* Keep invalid JSON editable. */ }
   const change = (next: Data) => { setText(pretty(next)); setGrant(false); };
   return <section className="settings-card document-editor" aria-busy={busy}><div className="resource-actions"><div><h2>{title}</h2>{help && <p className="resource-help">{help}</p>}</div><button className="secondary-btn" disabled={busy} onClick={() => void reload()}>{t("Reload")}</button></div><Notice error={error} message={message}/>{children}
+    {document && renderSnapshot?.(document)}
     {document && <><p className="resource-help">{revision ? t("Revision checked. Conflicts require explicit reload; drafts are never retried automatically.") : t("This endpoint merges settings without revision checks. Review carefully before saving.")}</p>{prompts && value && <PromptFields value={value} change={change} disabled={busy || readOnly}/>}{value && typeof value.experimental === "boolean" && <label className="check-field"><input type="checkbox" checked={value.experimental} disabled={busy || readOnly} onChange={event => change({ ...value, experimental: event.target.checked })}/>{t("Use the new macro engine")}</label>}
       {prompts ? <details className="advanced-json"><summary>{t("All prompt fields and generation triggers")}</summary><JsonEditor text={text} onChange={next => { setText(next); setGrant(false); }} disabled={busy || readOnly} label={title}/></details> : <JsonEditor text={text} onChange={next => { setText(next); setGrant(false); }} disabled={busy || readOnly} label={title}/>}
       {regex && <div className="resource-warning"><p>{t("Review every characterAllowed and presetAllowed scope in the draft. Grants cover future edits to those named cards/presets.")}</p><label className="check-field"><input type="checkbox" checked={grant} disabled={busy || readOnly} onChange={event => setGrant(event.target.checked)}/>{t("I explicitly authorize the scopes listed in this draft.")}</label></div>}

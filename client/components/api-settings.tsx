@@ -18,6 +18,7 @@ export function ApiSettings({ capabilities, onDirtyChange }: { capabilities: Cap
   const [api] = useState(createApiClient);
   const [model, setModel] = useState("");
   const [customUrl, setCustomUrl] = useState(DEFAULT_CUSTOM_URL);
+  const [savedCustomUrl, setSavedCustomUrl] = useState("");
   const [context, setContext] = useState(4095);
   const [maxTokens, setMaxTokens] = useState(300);
   const [configured, setConfigured] = useState(false);
@@ -48,6 +49,7 @@ export function ApiSettings({ capabilities, onDirtyChange }: { capabilities: Cap
         const oai = settings.typed?.oai_settings ?? settings.raw?.oai_settings ?? {};
         setModel(String(oai.custom_model ?? oai.openai_model ?? ""));
         setCustomUrl(String(oai.custom_url ?? DEFAULT_CUSTOM_URL));
+        setSavedCustomUrl(typeof oai.custom_url === "string" ? oai.custom_url.trim() : "");
         setContext(Number(oai.openai_max_context ?? 4095));
         setMaxTokens(Number(oai.openai_max_tokens ?? 300));
         setBaseline(JSON.stringify([String(oai.custom_model ?? oai.openai_model ?? ""), String(oai.custom_url ?? DEFAULT_CUSTOM_URL), Number(oai.openai_max_context ?? 4095), Number(oai.openai_max_tokens ?? 300)]));
@@ -96,6 +98,7 @@ export function ApiSettings({ capabilities, onDirtyChange }: { capabilities: Cap
         openai_max_context: context,
         openai_max_tokens: maxTokens,
       } }) });
+      setSavedCustomUrl(customUrl.trim());
       setMessage("Custom endpoint settings saved.");
       setProviderStatus("unchecked");
       setBaseline(JSON.stringify([model, customUrl, context, maxTokens]));
@@ -127,11 +130,13 @@ export function ApiSettings({ capabilities, onDirtyChange }: { capabilities: Cap
   };
 
   const openModelCatalog = async () => {
-    setModelDialog(true); setCatalogSearch(""); setCatalogError(null);
+    if (savingSettings || savingKey || catalogLoading) return;
+    setModelDialog(true); setCatalogModels([]); setCatalogSearch(""); setCatalogError(null);
+    if (!savedCustomUrl || customUrl.trim() !== savedCustomUrl) { setCatalogError({ message: "Save the custom Base URL in model settings before loading models.", local: true }); return; }
     if (!configured) { setCatalogError({ message: "Save the custom API key before loading models.", local: true }); return; }
     setCatalogLoading(true);
     try {
-      const payload = await api<{ models?: CatalogModel[] }>("/provider-models", { method: "POST", body: JSON.stringify({ baseUrl: customUrl }) });
+      const payload = await api<{ models?: CatalogModel[] }>("/provider-models", { method: "POST", body: "{}" });
       setCatalogModels(payload.models ?? []);
     } catch (e) { setCatalogError(settingsError(e, "Could not load the model catalog.")); }
     finally { setCatalogLoading(false); }
@@ -155,11 +160,11 @@ export function ApiSettings({ capabilities, onDirtyChange }: { capabilities: Cap
         <div className="settings-card-head"><div className="provider-symbol">◎</div><div><h2>{t("OpenAI-compatible endpoint")}</h2><p>{t("Base URL and model parameters")}</p></div><span className="supported-tag">{t("SUPPORTED")}</span></div>
         <div className="form-grid">
           <label className="field full-field">{t("Base URL")}<input value={customUrl} onChange={e => setCustomUrl(e.target.value)} placeholder={DEFAULT_CUSTOM_URL} autoComplete="url"/><small>{t("Defaults to OpenAI’s endpoint. The backend appends")} <code>/chat/completions</code>{t(". Never include credentials in the URL.")}</small></label>
-          <div className="field full-field"><label htmlFor="custom-model">{t("Model name")}</label><div className="model-picker-row"><input id="custom-model" value={model} onChange={e => { setModel(e.target.value); setModelMetadataLabel(""); }} placeholder="gpt-4o-mini" autoComplete="off"/><button className="catalog-button" type="button" disabled={!enabled(capabilities, "resources", "providerModels")} onClick={() => void openModelCatalog()}><Database size={13}/>{t("Fetch /models")}</button></div><small>{t("Load model IDs through /api/v1/provider-models. Enter any limits not reported by the provider.")}</small>{modelMetadataLabel && <small className="model-metadata-note">{t(modelMetadataLabel)}</small>}</div>
+          <div className="field full-field"><label htmlFor="custom-model">{t("Model name")}</label><div className="model-picker-row"><input id="custom-model" value={model} onChange={e => { setModel(e.target.value); setModelMetadataLabel(""); }} placeholder="gpt-4o-mini" autoComplete="off"/><button className="catalog-button" type="button" disabled={savingSettings || savingKey || catalogLoading || !enabled(capabilities, "resources", "providerModels")} onClick={() => void openModelCatalog()}><Database size={13}/>{t("Fetch /models")}</button></div><small>{t("Load model IDs through /api/v1/provider-models. Enter any limits not reported by the provider.")}</small>{modelMetadataLabel && <small className="model-metadata-note">{t(modelMetadataLabel)}</small>}</div>
           <label className="field">{t("Context length")}<input type="number" min={1} max={2000000} value={context} onChange={e => setContext(Number(e.target.value))}/></label>
           <label className="field">{t("Max response tokens")}<input type="number" min={1} max={2000000} value={maxTokens} onChange={e => setMaxTokens(Number(e.target.value))}/></label>
         </div>
-        <div className="settings-card-foot"><span>{t("Saved to the server’s SillyTavern settings.")}</span><button className="primary-btn" disabled={savingSettings || !enabled(capabilities, "resources", "settingsPatch") || !model.trim() || !context || !maxTokens} onClick={() => void saveSettings()}>{savingSettings ? <LoaderCircle size={14} className="spin-icon"/> : <Save size={14}/>}{t("Save model settings")}</button></div>
+        <div className="settings-card-foot"><span>{t("Saved to the server’s SillyTavern settings.")}</span><button className="primary-btn" disabled={savingSettings || !enabled(capabilities, "resources", "settingsPatch") || !context || !maxTokens} onClick={() => void saveSettings()}>{savingSettings ? <LoaderCircle size={14} className="spin-icon"/> : <Save size={14}/>}{t("Save model settings")}</button></div>
         {enabled(capabilities, "resources", "providerStatus") && <div className="settings-card-foot">
           <div><p role="status" data-provider-status={providerStatus}>{t(providerStatus === "valid" ? "Connection check succeeded" : providerStatus === "checking" ? "Checking provider connection…" : providerStatus === "failed" ? "Connection check failed" : "Provider connection not checked")}</p><small>{t("Checks access to the provider’s model catalog using saved settings.")}</small></div>
           <button className="secondary-btn" disabled={checkingProvider || providerStatus === "checking" || savingSettings || savingKey || Boolean(apiKey) || baseline !== JSON.stringify([model, customUrl, context, maxTokens])} onClick={() => void checkConnection()}>{t("Check provider connection")}</button>

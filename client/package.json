@@ -4,9 +4,9 @@
   "private": true,
   "scripts": {
     "dev": "node scripts/dev.mjs",
-    "dev:web": "NEXT_DIST_DIR=.next-dev next dev --hostname 127.0.0.1",
-    "build": "NEXT_DIST_DIR=.next-build next build",
-    "start": "NEXT_DIST_DIR=.next-build next start --hostname 127.0.0.1",
+    "dev:web": "node scripts/next.mjs dev --hostname 127.0.0.1",
+    "build": "node scripts/next.mjs build",
+    "start": "node scripts/next.mjs start --hostname 127.0.0.1",
     "lint": "next lint"
   },
   "dependencies": {

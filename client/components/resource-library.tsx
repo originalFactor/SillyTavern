@@ -2,7 +2,9 @@
 
 import { useI18n } from "@/lib/i18n";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useImperativeHandle, useMemo, useRef, useState, type Ref } from "react";
+import { flushSync } from "react-dom";
+import type { NativeDisplayCommand } from "@/lib/tavern-helper-display";
 import { createApiClient } from "@/lib/api";
 import { base64File, cardField, downloadFile, enabled, encode, jsonFile, messageOf, objectJson, pretty, type Capabilities, type Data, type Target } from "@/lib/workspace";
 import { Notice, useDraftGuard, type NoticeError } from "./document-editor";
@@ -25,6 +27,71 @@ function LibraryFields({ kind, value, change, characters, capabilities, disabled
   if (kind === "groups") return <div className="resource-fields">{fields(["name"])}<p className="resource-help">{t("Supported group subset. Members use avatar filenames; full group compatibility remains incomplete.")}</p><fieldset className="member-picker" disabled={disabled}><legend>{t("Members")}</legend>{characters.map(character => <label key={character.id} className="check-field"><input type="checkbox" checked={value.members?.includes(character.avatar) ?? false} onChange={event => { const members = event.target.checked ? [...(value.members ?? []), character.avatar] : (value.members ?? []).filter((member: string) => member !== character.avatar); change({ ...value, members, disabled_members: (value.disabled_members ?? []).filter((member: string) => members.includes(member)) }); }}/>{character.name}</label>)}</fieldset></div>;
   const entries: Data = value.entries ?? {};
   return <div className="world-entries"><p className="resource-help">{t("The field editor shows the first 100 entries. Advanced JSON retains the complete book.")}</p><div className="resource-actions"><h3>{t("Entries")}</h3><button className="secondary-btn" disabled={disabled} onClick={() => { let uid = 0; while (Object.hasOwn(entries, String(uid))) uid++; change({ ...value, entries: { ...entries, [uid]: { uid, key: [], keysecondary: [], comment: "New entry", content: "", constant: false, disable: false, position: 0, order: 100 } } }); }}>{t("Add entry")}</button></div>{Object.entries(entries).slice(0, 100).map(([id, entry]) => { const update = (patch: Data) => change({ ...value, entries: { ...entries, [id]: { ...entry, ...patch } } }); return <details className="prompt-entry" key={id}><summary>{entry.comment || t("Entry {id}", { id })}{entry.disable ? t(" · disabled") : ""}</summary><label className="field">{t("Title")}<input disabled={disabled} value={entry.comment ?? ""} onChange={event => update({ comment: event.target.value })}/></label><label className="field">{t("Primary keys (one per line)")}<textarea className="resource-text" disabled={disabled} value={(entry.key ?? []).join("\n")} onChange={event => update({ key: event.target.value.split("\n") })}/></label><label className="field">{t("Content")}<textarea className="resource-text" disabled={disabled} value={entry.content ?? ""} onChange={event => update({ content: event.target.value })}/></label><label className="check-field"><input type="checkbox" disabled={disabled} checked={entry.constant === true} onChange={event => update({ constant: event.target.checked })}/>{t("Always active")}</label><label className="check-field"><input type="checkbox" disabled={disabled} checked={entry.disable === true} onChange={event => update({ disable: event.target.checked })}/>{t("Disabled")}</label><button className="secondary-btn" disabled={disabled} onClick={() => { const next = { ...entries }; delete next[id]; change({ ...value, entries: next }); }}>{t("Remove entry from draft")}</button></details>; })}</div>;
+}
+
+type Book = { name: string; revision: string; book: Data };
+export type WorldEditorReload = (editor: NonNullable<NativeDisplayCommand["editor"]>, signal: AbortSignal, assertCurrent: () => void) => Promise<boolean>;
+
+// The display can select an existing book, never edit it. Only local controls can save a draft.
+export function ConversationWorldEditor({ capabilities, onDirtyChange, ref }: { capabilities: Capabilities; onDirtyChange: (dirty: boolean) => void; ref: Ref<WorldEditorReload> }) {
+  const { t } = useI18n();
+  const [api] = useState(createApiClient);
+  const panel = useRef<HTMLDetailsElement>(null);
+  const [snapshot, setSnapshot] = useState<{ file: Book; baseline: string } | null>(null);
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<NoticeError>("");
+  const dirty = !!snapshot && text !== snapshot.baseline;
+  const discard = useDraftGuard(dirty, onDirtyChange);
+  const limit = CONFIG["world-info"].limit;
+  const apply = (file: Book) => {
+    const baseline = pretty(file.book);
+    setSnapshot({ file, baseline }); setText(baseline); setError("");
+  };
+  useImperativeHandle(ref, () => {
+    return async ({ file, loadIfNotSelected }, owner, check) => {
+      if (busy || dirty || (!loadIfNotSelected && snapshot?.file.name !== file)) return false;
+      const signal = AbortSignal.any([owner, AbortSignal.timeout(6500)]);
+      const guard = () => {
+        check(); signal.throwIfAborted();
+        return !document.querySelector("dialog[open]");
+      };
+      if (!guard()) return false;
+      const catalog = await api<{ books: { name: string }[] }>("/world-info", { signal });
+      if (!guard() || !catalog.books.some(book => book.name === file)) return false;
+      const next = await api<Book>(`/world-info/${encode(file)}`, { signal });
+      if (!guard() || next.name !== file || !next.revision) return false;
+      flushSync(() => apply(next));
+      if (!panel.current?.isConnected) throw Error("The World Info editor is unavailable.");
+      panel.current.open = true;
+      return true;
+    };
+  }, [api, busy, dirty, snapshot]);
+  const value = useMemo(() => {
+    if (!text) return null;
+    try { return objectJson(text, limit); } catch { return null; }
+  }, [text, limit]);
+  if (!snapshot) return null;
+  const { file } = snapshot;
+  const save = async () => {
+    if (!value || !dirty || busy) return;
+    setBusy(true); setError("");
+    try {
+      const body = { book: value, expectedRevision: file.revision };
+      apply(await api<Book>(`/world-info/${encode(file.name)}`, { method: "PUT", body: JSON.stringify(body) }));
+    } catch (e) { setError({ detail: messageOf(e), hint: "Draft retained. Inspect state before retrying a mutation." }); }
+    finally { setBusy(false); }
+  };
+  return <details className="preview-panel world-editor" ref={panel}>
+    <summary>{t("World Info books")} · {file.name}{dirty && ` · ${t("Unsaved draft")}`}</summary>
+    <Notice error={error}/>
+    {value && <LibraryFields kind="world-info" value={value} change={next => setText(pretty(next))} characters={[]} capabilities={capabilities} disabled={busy}/>}
+    <details className="advanced-json"><summary>{t("All fields / advanced JSON")}</summary><JsonEditor text={text} onChange={setText} disabled={busy} label={file.name}/></details>
+    <div className="resource-actions">
+      <button className="secondary-btn" disabled={busy} onClick={() => { if (discard()) { setSnapshot(null); setText(""); } }}>{t("Close book")}</button>
+      <button className="primary-btn" disabled={busy || !dirty || !value} onClick={() => void save()}>{t("Save")}</button>
+    </div>
+  </details>;
 }
 
 export function ResourceLibrary({ kind, capabilities, onDirtyChange, onChanged, onOpenChats }: { kind: LibraryKind; capabilities: Capabilities; onDirtyChange: (dirty: boolean) => void; onChanged: () => void; onOpenChats: (target: Target) => void }) {

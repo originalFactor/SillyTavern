@@ -1,7 +1,10 @@
 export type Connection = { baseUrl: string; token: string };
 export type ApiRequestInit = RequestInit & { timeoutMs?: number };
 export type Character = { id: string; name: string; avatar?: string; description?: string; chatCount?: number; [key: string]: unknown };
-export type ChatMessage = { index: number; name?: string; mes?: string; is_user?: boolean; is_system?: boolean; send_date?: string; swipes?: string[]; swipe_id?: number; native_display?: string; native_display_reasoning?: string; extra?: Record<string, unknown>; [key: string]: unknown };
+export type ChatMessage = { index: number; name?: string; mes?: string; is_user?: boolean; is_system?: boolean; send_date?: string; swipes?: string[]; swipe_id?: number; native_display?: string; native_display_reasoning?: string; native_display_html?: string; native_display_reasoning_html?: string; extra?: Record<string, unknown>; [key: string]: unknown };
+export type PromptFieldOverrides = Partial<Record<"world_info_before" | "persona_description" | "char_description" | "char_personality" | "scenario" | "world_info_after" | "dialogue_examples", string>> & {
+  chat_history?: { with_depth_entries?: boolean; author_note?: string; prompts?: Array<{ role: "system" | "user" | "assistant"; content: string }> };
+};
 
 export class ApiError extends Error {
   constructor(message: string, readonly status: number, readonly code: string, readonly requestId?: string, readonly details?: unknown, readonly retryable = false) { super(message); }
@@ -30,6 +33,31 @@ export function setSessionToken(token: string) {
   sessionBase = next; sessionToken = token; connectionVersion++;
 }
 export const activeConnectionBase = () => sessionBase;
+
+/** The capability is sent once in a WS frame, never in its URL or browser storage. */
+export function openExtensionSocket(options: Record<string, unknown>, receive: (message: any) => void, closed: () => void) {
+  const version = connectionVersion;
+  if (!sessionBase || !sessionToken) throw Error("Connect to the local server before loading an extension.");
+  const url = new URL("/api/v1/extensions/runtime/ws", sessionBase);
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  const socket = new WebSocket(url);
+  let seq = 0;
+  const send = (message: object) => {
+    if (version !== connectionVersion || socket.readyState !== WebSocket.OPEN) throw Error("The extension connection changed or closed. Reload before continuing.");
+    socket.send(JSON.stringify({ ...message, seq: ++seq }));
+  };
+  socket.onopen = () => {
+    if (version !== connectionVersion) { socket.close(); return; }
+    socket.send(JSON.stringify({ ...options, type: "open", token: sessionToken }));
+  };
+  socket.onmessage = event => {
+    if (version !== connectionVersion) { socket.close(); return; }
+    try { receive(JSON.parse(event.data)); } catch { socket.close(); }
+  };
+  socket.onclose = closed;
+  socket.onerror = () => socket.close();
+  return { send, close: () => socket.close() };
+}
 
 export function createApiClient() {
   const version = connectionVersion;

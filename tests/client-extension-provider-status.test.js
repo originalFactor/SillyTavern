@@ -3,7 +3,7 @@ import ts from 'typescript';
 import { describe, expect, jest, test } from '@jest/globals';
 
 function load(file, name) {
-    const source = fs.readFileSync(new URL(`../client/lib/extension-runtime/${file}.ts`, import.meta.url), 'utf8');
+    const source = fs.readFileSync(new URL(`../src/headless/extension-runtime/${file}.ts`, import.meta.url), 'utf8');
     const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2017 } });
     const exports = {}; new Function('exports', outputText)(exports);
     return new Function(`return (${exports[name].toString()});`)();

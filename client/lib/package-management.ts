@@ -1,19 +1,20 @@
 export type PackageKind = "extension" | "server-plugin";
-export type PackageAction = "install" | "upgrade" | "remove";
+export type PackageAction = "install" | "upgrade" | "reinstall" | "remove";
 export type PackageIdentity = { kind: PackageKind; name: string };
 export type ManagedPackage = PackageIdentity & {
   id: string;
+  manageable: boolean;
   version?: string;
   repository?: string;
   commit?: string;
-  manageable: boolean;
+  branch?: string;
   diagnostic?: string;
 };
 export type PackageInventory = { enabled: boolean; revision: string; packages: ManagedPackage[]; diagnostics?: string[] };
 export type PackageResult = PackageIdentity & { ok: boolean; message: string };
-export type PackageOutcome = { results: PackageResult[]; restartRequired: boolean };
+export type PackageOutcome = { results: PackageResult[]; restartRequired: boolean; revision: string | null };
 export type PackagePlan = { action: "install"; kind: PackageKind; name: string; url: string } |
-  { action: "upgrade" | "remove"; packages: PackageIdentity[] };
+  { action: "upgrade" | "reinstall" | "remove"; packages: PackageIdentity[] };
 
 export const packageKey = (item: PackageIdentity) => JSON.stringify([item.kind, item.name]);
 
@@ -27,7 +28,7 @@ export function installPlan(kind: PackageKind, name: string, source: string): Pa
 }
 
 // Capture exact selected identities, not a mutable filter or a future inventory.
-export function bulkPlan(action: "upgrade" | "remove", inventory: ManagedPackage[], selected: ReadonlySet<string>): PackagePlan {
+export function bulkPlan(action: "upgrade" | "reinstall" | "remove", inventory: ManagedPackage[], selected: ReadonlySet<string>): PackagePlan {
   const packages = inventory.filter(item => item.manageable && selected.has(packageKey(item))).map(({ kind, name }) => ({ kind, name }));
   if (!packages.length) throw new Error("Select at least one manageable plugin.");
   if (packages.length > 32) throw new Error("Select at most 32 plugins per action.");

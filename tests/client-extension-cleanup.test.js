@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import ts from 'typescript';
 import { describe, expect, test } from '@jest/globals';
 
-const source = fs.readFileSync(new URL('../client/lib/extension-runtime/cleanup.ts', import.meta.url), 'utf8');
+const source = fs.readFileSync(new URL('../src/headless/extension-runtime/cleanup.ts', import.meta.url), 'utf8');
 const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2017 } });
 const exports = {}; new Function('exports', outputText)(exports);
 // Reconstruct the serialized function exactly as the browser does.
@@ -70,23 +70,43 @@ describe('source-derived isolated text cleanup', () => {
         expect(clean(api, 'reply', { isImpersonate: true, trimNames: false })).toBe('reply');
         const { api: character, calls: skipped } = await runtime({ allow_name2_display: false });
         expect(() => clean(character, 'reply', { trimWrongNames: false, trimNames: false })).toThrow('name stripping');
-        expect(() => character.cleanUpMessage({ getMessage: 'reply' })).toThrow('stopping strings');
+        expect(() => character.cleanUpMessage({ getMessage: 'reply' })).toThrow('name stripping');
         expect(skipped).toEqual([]); expect(calls).toHaveLength(2);
         for (const context of [{ characterId: 0 }, { groupId: 'team' }, { chat: [] }]) {
             const { api } = await runtime({}, { getContext: () => context });
             expect(() => clean(api, 'reply')).toThrow('not bound');
         }
     });
-    test('never guesses missing settings, other APIs, or malformed arguments', async () => {
+    test('unbound frames reject custom/ephemeral stops without regex evaluation or fabricated generation state', async () => {
+        const { api, calls } = await runtime();
+        for (const action of [() => api.getCustomStoppingStrings(), () => api.getStoppingStrings(), () => api.addEphemeralStoppingString('STOP'), () => api.getEphemeralStoppingStrings()]) expect(action).toThrow('not bound');
+        expect(calls).toEqual([]);
+    });
+    test('rejects unbound context, other APIs, and malformed arguments', async () => {
         const { api: missing } = await runtime({}, { request: async () => ({ mainApi: 'openai' }) });
-        expect(() => clean(missing, 'reply')).toThrow('hasUserPromptBias setting is unavailable');
+        expect(() => clean(missing, 'reply')).toThrow('name stripping requires a native character/user name context');
         const { api: other } = await runtime({ mainApi: 'kobold' }, { reasoning: { getMainApi: () => 'kobold' } });
-        expect(() => clean(other, 'reply')).toThrow('only Chat Completion');
+        expect(() => clean(other, 'reply')).toThrow('text instruct settings are not bound');
+        const { api: unknown } = await runtime({ mainApi: 'unknown' }, { reasoning: { getMainApi: () => 'unknown' } });
+        expect(() => clean(unknown, 'reply')).toThrow('unknown source API');
         const { api: stale } = await runtime({}, { reasoning: { getMainApi: () => 'textgenerationwebui' } });
         expect(() => clean(stale, 'reply')).toThrow('settings changed');
         const { api } = await runtime();
         for (const value of [1, true, {}, []]) expect(() => clean(api, value)).toThrow(TypeError);
         for (const value of ['STOP', {}, [1]]) expect(() => clean(api, 'reply', { stoppingStrings: value })).toThrow(TypeError);
+    });
+    test.each(['kobold', 'koboldhorde', 'novel', 'textgenerationwebui'])('text %s cleanup applies instruct cutoffs and output-leak removal without Chat Completion settings', async mainApi => {
+        const instruct = { enabled: true, stop_sequence: '[STOP]', input_sequence: '[USER]', output_sequence: '[ASSISTANT]\n[RESPONSE]', last_output_sequence: '[LAST]', sequences_as_stop_strings: true };
+        const { api, calls } = await runtime({ mainApi, instruct }, { reasoning: { getMainApi: () => mainApi } });
+        expect(clean(api, '[ASSISTANT]Kept [RESPONSE]text[LAST][USER]forbidden')).toBe('Kept text');
+        expect(clean(api, 'Kept[STOP]forbidden')).toBe('Kept');
+        expect(clean(api, '[ASSISTANT]Continue[LAST]', { isContinue: true })).toBe('Continue');
+        expect(clean(api, '[ASSISTANT]impersonated', { isImpersonate: true })).toBe('[ASSISTANT]impersonated');
+        expect(calls).toHaveLength(4);
+    });
+    test('Chat Completion ignores instruct sequences even with a shared instruct snapshot', async () => {
+        const { api } = await runtime({ instruct: { enabled: true, stop_sequence: '[STOP]', input_sequence: '[USER]', output_sequence: '[ASSISTANT]', sequences_as_stop_strings: true } });
+        expect(clean(api, '[ASSISTANT]Kept[USER]literal[STOP]')).toBe('[ASSISTANT]Kept[USER]literal[STOP]');
     });
     test('initialization is non-exported, deduplicated and latches failures', async () => {
         let calls = 0;
@@ -153,11 +173,22 @@ describe('source-derived isolated text cleanup', () => {
     });
     test('fails visibly on missing settings and API changes while keeping empty branches available', async () => {
         const { api: missing } = await runtime({}, { request: async () => ({ mainApi: 'openai' }) });
-        expect(() => missing.baseChatReplace('text')).toThrow('baseChatReplace (collapse_newlines setting is unavailable');
+        expect(missing.baseChatReplace('text\n\nnext')).toBe('text\n\nnext');
         expect(() => missing.parseMesExamples('example')).toThrow('parseMesExamples (exampleSeparator setting is unavailable');
         const { api } = await runtime({}, { reasoning: { getMainApi: () => 'kobold' } });
         expect(() => api.parseMesExamples('example')).toThrow('API settings changed');
         expect(api.parseMesExamples('<START>')).toEqual([]);
+    });
+    test('applies source switch defaults to sparse snapshots while preserving explicit false', async () => {
+        const overrides = {
+            request: async () => ({ mainApi: 'openai' }),
+            getContext: () => ({ name1: 'Reader', name2: 'Aria' }),
+            browserMacros: { getUserPromptBias: () => '', substituteParams: value => value },
+        };
+        const { api } = await runtime({}, overrides);
+        expect(api.cleanUpMessage({ getMessage: 'Aria: ** bold **  \nReader: ignored' })).toBe('**bold**');
+        const { api: literal } = await runtime({}, { ...overrides, request: async () => ({ mainApi: 'openai', allow_name1_display: true, allow_name2_display: true, trim_spaces: false, auto_fix_generated_markdown: false }) });
+        expect(literal.cleanUpMessage({ getMessage: '  Aria: ** bold **  ', trimNames: false })).toBe('  Aria: ** bold **');
     });
     test('exposes source-compatible standalone formatting helpers', async () => {
         const { api } = await runtime();

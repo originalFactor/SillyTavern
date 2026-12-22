@@ -21,7 +21,7 @@ describe('client plugin management plans', () => {
     test.each(['', '../plugin', 'a/b', 'a\\b', '.hidden', '-option', 'a b', 'a'.repeat(65)])('rejects unsafe install folder %s', name => {
         expect(() => installPlan('extension', name, 'https://example.test/plugin')).toThrow('folder name');
     });
-    test.each(['upgrade', 'remove'])('captures exact identities for bulk %s without conflating kinds', action => {
+    test.each(['upgrade', 'reinstall', 'remove'])('captures exact identities for bulk %s without conflating kinds', action => {
         const extension = { kind: 'extension', name: 'same', id: 'local/same', manageable: true };
         const server = { kind: 'server-plugin', name: 'same', id: 'same', manageable: true };
         const readOnly = { kind: 'extension', name: 'builtin', id: 'builtin', manageable: false };

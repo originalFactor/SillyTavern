@@ -123,6 +123,44 @@ describe('parent-owned printMessages rendering lifecycle', () => {
     });
 });
 
+describe('bounded page requests sharing the transcript commit barrier', () => {
+    test('waits for the requested target page commit and never scrolls to latest', async () => {
+        const request = { messageId: 5, anchor: { after: 5 }, revision: 'admitted' };
+        const page = { messages: [{ index: 6, mes: 'target' }], revision: 'admitted' };
+        const publish = jest.fn(), latestScroll = jest.fn(), targetScroll = jest.fn();
+        const printer = createExtensionChatPrinter({
+            read: async (_signal, requested) => requested.anchor.after === 5 ? page : { messages: [{ index: 100, mes: 'latest' }] },
+            publish,
+            scroll: requested => { if (requested) targetScroll(); else latestScroll(); },
+        });
+        const pending = printer.printMessages(undefined, request);
+        await tick();
+        expect(publish.mock.calls[0][0].messages).toEqual([{ index: 6, mes: 'target' }]);
+        expect(targetScroll).not.toHaveBeenCalled();
+        printer.committed({}); expect(targetScroll).not.toHaveBeenCalled();
+        printer.committed(publish.mock.calls[0][1]); await pending;
+        expect(targetScroll).toHaveBeenCalledTimes(1); expect(latestScroll).not.toHaveBeenCalled();
+    });
+    test.each(['cancel', 'abort', 'dispose'])('a %s after publishing cannot commit a bounded page or scroll late', async failure => {
+        const owner = new AbortController(), publish = jest.fn(), scroll = jest.fn();
+        const printer = createExtensionChatPrinter({ read: async () => ({ messages: [{ index: 6 }] }), publish, scroll });
+        const pending = printer.printMessages(owner.signal, { messageId: 5, anchor: { after: 5 } });
+        const rejected = expect(pending).rejects.toThrow(/changed|aborted/);
+        await tick();
+        if (failure === 'abort') owner.abort(); else printer[failure]();
+        printer.committed(publish.mock.calls[0][1]); await rejected;
+        expect(scroll).not.toHaveBeenCalled();
+    });
+    test('a failed target commit rejects without falling back to the latest transcript', async () => {
+        const publish = jest.fn(), read = jest.fn(async () => ({ messages: [] }));
+        const printer = createExtensionChatPrinter({ read, publish, scroll() { throw Error('Target missing from committed page'); } });
+        const pending = printer.printMessages(undefined, { messageId: 5 });
+        const rejected = expect(pending).rejects.toThrow('Target missing');
+        await tick(); printer.committed(publish.mock.calls[0][1]); await rejected;
+        expect(read).toHaveBeenCalledTimes(1);
+    });
+});
+
 
 describe('native generation activity projection', () => {
     test('separates submissions, worker activity, drained recovery and group batches', () => {

@@ -3,6 +3,7 @@ export const PRESET_KINDS = [
   { id: "context", label: "Context" },
   { id: "instruct", label: "Instruct" },
   { id: "sysprompt", label: "System prompt" },
+  { id: "reasoning", label: "Reasoning template" },
 ] as const;
 
 export type PresetKind = typeof PRESET_KINDS[number]["id"];
