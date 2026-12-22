@@ -5,3 +5,8 @@
 /config.yaml
 /compat-source/
 /data/
+/.browser-proof*/
+/.native-chat-render-proof/
+/.tmp*/
+/artifacts/
+/tmp/
