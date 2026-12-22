@@ -5,11 +5,14 @@ import { assertChatIdle } from './generation-store.js';
 import { runNativeText } from './prompt.js';
 import { persistMacroEffects } from './macros.js';
 import { readCharacter, mutateChat, pageChat } from './session.js';
+import { NATIVE_MARKDOWN_POLICY } from './native-markdown.js';
 
 const revision = (chat: any) => crypto.createHash('sha256').update(JSON.stringify(chat)).digest('hex');
 export async function renderedChatPage(session: any, characterId: any, chatId: any, options: any) {
     const character = await readCharacter(session, characterId);
-    const { chat } = localChat(session, characterId, chatId);
+    const digest = crypto.createHash('sha256');
+    const { chat } = localChat(session, characterId, chatId, digest);
+    const transcriptRevision = digest.digest('hex');
     const page = pageChat(chat, options);
     const result: any = await runNativeText(session, character.data, chat, { mode: 'display', characterId, chatId, nativeContext: options.nativeContext ?? {}, messages: page.messages.filter((message: any) => typeof message.mes === 'string') });
     const views = new Map<number, Record<string, any>>(result.messages.map((message: any) => [message.index, message] as [number, Record<string, any>]));
@@ -21,9 +24,9 @@ export async function renderedChatPage(session: any, characterId: any, chatId: a
         if (!view) return message;
         const diagnostics = !attached && warnings.length ? { native_regex_warnings: warnings } : {};
         attached = true;
-        return { ...message, native_display: view.display, native_display_reasoning: view.displayReasoning, ...diagnostics };
+        return { ...message, native_display: view.display, native_display_reasoning: view.displayReasoning, native_display_html: view.html, native_display_reasoning_html: view.reasoningHtml, ...diagnostics };
     });
-    return page;
+    return { ...page, revision: transcriptRevision, headerPresent: true, formattingPolicy: NATIVE_MARKDOWN_POLICY.name };
 }
 
 /** Awaiting regex must not let a stale editor overwrite a newer transcript. */

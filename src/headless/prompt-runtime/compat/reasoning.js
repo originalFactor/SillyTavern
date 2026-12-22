@@ -30,6 +30,17 @@ export class PromptReasoning {
         return PromptReasoning.#LATEST.prefixReasoningFormatted;
     }
 
+    /** Exact eligible, prompt-filtered continuation state for the stream owner. */
+    static getLatestState() {
+        const latest = PromptReasoning.#LATEST;
+        return {
+            prefixReasoning: latest?.prefixReasoning ?? '',
+            prefixReasoningFormatted: latest?.prefixReasoningFormatted ?? '',
+            prefixDuration: latest?.prefixDuration ?? null,
+            prefixIncomplete: latest?.prefixIncomplete ?? false,
+        };
+    }
+
     /**
      * Free the latest reasoning instance.
      * To be called when the generation has ended or stopped.

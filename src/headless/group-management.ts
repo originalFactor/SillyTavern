@@ -6,10 +6,11 @@ import { sync as writeFileAtomicSync } from 'write-file-atomic';
 
 import { ApiError, requireSafeId } from './contract.js';
 import { assertCharacterIdle, assertChatIdle } from './generation-store.js';
-import { listCharacters, pageChat, readCharacter, writeChat } from './session.js';
+import { listCharactersSync, pageChat, readCharacter, readCharacterSync, writeChat } from './session.js';
 import { persistMacroEffects } from './macros.js';
 import { runNativeDisplayBatch, runNativeText } from './prompt.js';
 import { readTranscriptSnapshot } from './chat-snapshot.js';
+import { NATIVE_MARKDOWN_POLICY } from './native-markdown.js';
 
 const MAX_GROUP_BYTES = 512 * 1024;
 const MAX_MEMBERS = 32;
@@ -37,14 +38,14 @@ function revision(bytes: any) {
 function validateGroup(group: any) {
     if (!group || typeof group !== 'object' || Array.isArray(group)) throw new ApiError(400, 'validation', 'A group object is required.');
     if (typeof group.name !== 'string' || !group.name.trim() || group.name.length > 200) throw new ApiError(400, 'validation', 'Group name must contain 1–200 characters.');
-    if (!Array.isArray(group.members) || group.members.length === 0 || group.members.length > MAX_MEMBERS) throw new ApiError(400, 'validation', 'A group must contain 1–32 members.');
+    if (!Array.isArray(group.members) || group.members.length > MAX_MEMBERS) throw new ApiError(400, 'validation', 'A group must contain 0–32 members.');
     // ST stores group members as character avatar filenames. Keep that exact
     // identifier in the descriptor because the filename is also the lookup
     // key used by the browser group runtime.
+    // Source member removal retains disabled history, and existing duplicate
+    // avatars are meaningful to first-match removal/enable. Preserve both lists.
     const members = group.members.map((member: any) => requireSafeId(String(member), 'memberId'));
-    if (new Set(members).size !== members.length) throw new ApiError(400, 'validation', 'Group members must be unique.');
     const disabled = Array.isArray(group.disabled_members) ? group.disabled_members.map((member: any) => requireSafeId(String(member), 'disabledMemberId')) : [];
-    if (disabled.some((member: any) => !members.includes(member))) throw new ApiError(400, 'validation', 'Disabled members must belong to the group.');
     const activation = Number(group.activation_strategy ?? 0);
     const mode = Number(group.generation_mode ?? 0);
     if (!Number.isInteger(activation) || !GROUP_ACTIVATION_STRATEGIES.has(activation)) throw new ApiError(400, 'validation', 'Unknown group activation strategy.');
@@ -54,7 +55,7 @@ function validateGroup(group: any) {
     return {
         ...group,
         members,
-        disabled_members: [...new Set(disabled)],
+        disabled_members: disabled,
         activation_strategy: activation,
         generation_mode: mode,
         chats,
@@ -66,16 +67,16 @@ function validateGroup(group: any) {
     };
 }
 
-async function readGroup(session: any, groupId: any) {
+function readGroup(session: any, groupId: any) {
     const { id, file } = groupPath(session, groupId);
     if (!fs.existsSync(file)) throw new ApiError(404, 'not_found', 'Group not found.');
-    const stat = fs.statSync(file);
-    if (!stat.isFile() || stat.size > MAX_GROUP_BYTES) throw new ApiError(422, 'validation', 'Group file is invalid or oversized.');
+    const stat = fs.lstatSync(file);
+    if (stat.isSymbolicLink() || !stat.isFile() || stat.size > MAX_GROUP_BYTES) throw new ApiError(422, 'validation', 'Group file is invalid or oversized.');
     const bytes = fs.readFileSync(file);
     let group;
-    try { group = JSON.parse(bytes.toString('utf8')); } catch { throw new ApiError(422, 'validation', 'Group file is not valid JSON.'); }
+    try { group = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)); } catch { throw new ApiError(422, 'validation', 'Group file is not valid UTF-8 JSON.'); }
     if (group && typeof group === 'object' && !Array.isArray(group) && group.chat_id === undefined) {
-        const characters = await listCharacters(session);
+        const characters = listCharactersSync(session);
         const members = Array.isArray(group.members) ? group.members : [];
         const avatars = members.map((name: any) => characters.find(character => character.name === name)?.avatar);
         if (avatars.some((avatar: any) => !avatar)) throw new ApiError(422, 'validation', 'A legacy group member could not be matched to a character.');
@@ -101,24 +102,36 @@ export async function listGroups(session: any) {
         }));
 }
 
-export async function getGroup(session: any, groupId: any) {
-    const item = await readGroup(session, groupId);
+/** Synchronous group reads without transcripts; retains ordinary legacy member-name resolution. */
+export function getGroupSync(session: any, groupId: any) {
+    const item = readGroup(session, groupId);
     return { id: item.id, revision: item.revision, group: item.group };
+}
+
+export async function getGroup(session: any, groupId: any) {
+    return getGroupSync(session, groupId);
 }
 
 /** Load the member cards needed for a group prompt in group order. */
 export async function loadGroupCharacters(session: any, group: any) {
+    return loadGroupCharactersSync(session, group);
+}
+
+/** Synchronous member contexts for source APIs whose macro/variable calls are synchronous. */
+export function loadGroupCharactersSync(session: any, group: any) {
     const characters = [];
     for (const avatar of group.members) {
         if (!avatar.endsWith('.png')) throw new ApiError(422, 'unsupported', 'Group member avatar format is not supported.');
         let card;
         try {
-            card = await readCharacter(session, avatar.slice(0, -4));
+            card = readCharacterSync(session, avatar.slice(0, -4));
         } catch (error) {
             if (error instanceof ApiError && error.status === 404) continue;
             throw error;
         }
-        characters.push({ ...card.data, name: card.name, avatar: card.avatar, data: card.data });
+        characters.push({ ...card.data, name: card.name, avatar: card.avatar,
+            talkativeness: card.raw.spec !== undefined && card.raw.data !== undefined
+                ? card.raw.data?.extensions?.talkativeness : card.raw.talkativeness, data: card.data });
     }
     return characters;
 }
@@ -183,14 +196,12 @@ export async function listGroupChats(session: any, groupId: any) {
     });
 }
 
-/** Delete one group chat after checking the group revision and shared references. */
-export async function deleteGroupChat(session: any, groupId: any, chatId: any, expectedRevision: any) {
-    const item = await readGroup(session, groupId);
-    const { id, file } = chatPath(session, chatId);
-    if (!item.group.chats.includes(id)) throw new ApiError(404, 'not_found', 'Group chat is not attached to this group.');
-    if (!expectedRevision || expectedRevision !== item.revision) throw new ApiError(409, 'conflict', 'Group changed since it was opened. Reload before deleting a chat.');
-    assertCharacterIdle(session.handle, item.id, session.directories, 'group');
-    assertChatIdle(session.handle, item.id, id, session.directories, 'group');
+export function assertExclusiveGroupChat(session: any, item: ReturnType<typeof readGroup>, id: string) {
+    const key = id.toLowerCase();
+    const matches = (chat: string) => chat.toLowerCase() === key;
+    if (item.group.chats.some((chat: string) => chat !== id && matches(chat))) {
+        throw new ApiError(409, 'conflict', 'Another attachment can refer to the same group chat filename.');
+    }
     for (const entry of fs.readdirSync(session.directories.groups, { withFileTypes: true })) {
         if (!entry.isFile() || !entry.name.endsWith('.json') || entry.name === `${item.id}.json`) continue;
         let other;
@@ -203,8 +214,41 @@ export async function deleteGroupChat(session: any, groupId: any, chatId: any, e
             throw new ApiError(409, 'conflict', 'Cannot verify whether another group references this chat. Inspect the group files before deleting.');
         }
         const chats = other.chat_id === undefined ? [path.parse(entry.name).name] : (other.chats ?? []);
-        if (chats.includes(id)) throw new ApiError(409, 'conflict', 'Another group references this chat. Remove the shared reference before deleting.');
+        if (chats.some(matches) || (typeof other.chat_id === 'string' && matches(other.chat_id))) throw new ApiError(409, 'conflict', 'Another group references this chat. Remove the shared reference before deleting.');
     }
+}
+
+/** Group filenames are global, including attachments whose JSONL is not yet created. */
+export function renameGroupChat(session: any, groupId: string, previous: string, next: string, expectedRevision: string) {
+    const item = readGroup(session, groupId);
+    const source = chatPath(session, previous), target = chatPath(session, next);
+    if (item.revision !== expectedRevision || !item.group.chats.includes(previous)) throw new ApiError(409, 'conflict', 'Group or attachment changed before rename.');
+    if (item.group.chats.includes(next) || fs.existsSync(target.file)) throw new ApiError(409, 'conflict', 'Group chat ID already exists.');
+    assertExclusiveGroupChat(session, item, previous);
+    assertExclusiveGroupChat(session, item, next);
+    assertChatIdle(session.handle, groupId, previous, session.directories, 'group');
+    assertChatIdle(session.handle, groupId, next, session.directories, 'group');
+    const chats = item.group.chats.filter((id: string) => id !== previous);
+    chats.push(next);
+    const updated = saveGroup(session, { groupId, expectedRevision, create: false,
+        group: { ...item.group, chats, chat_id: item.group.chat_id === previous ? next : item.group.chat_id } });
+    try {
+        fs.renameSync(source.file, target.file);
+    } catch (error) {
+        saveGroup(session, { groupId, group: item.group, expectedRevision: updated.revision, create: false });
+        throw error;
+    }
+}
+
+/** Delete one group chat after checking the group revision and shared references. */
+export async function deleteGroupChat(session: any, groupId: any, chatId: any, expectedRevision: any) {
+    const item = readGroup(session, groupId);
+    const { id, file } = chatPath(session, chatId);
+    if (!item.group.chats.includes(id)) throw new ApiError(404, 'not_found', 'Group chat is not attached to this group.');
+    if (!expectedRevision || expectedRevision !== item.revision) throw new ApiError(409, 'conflict', 'Group changed since it was opened. Reload before deleting a chat.');
+    assertCharacterIdle(session.handle, item.id, session.directories, 'group');
+    assertChatIdle(session.handle, item.id, id, session.directories, 'group');
+    assertExclusiveGroupChat(session, item, id);
     const chats = item.group.chats.filter((chat: any) => chat !== id);
     const updated = saveGroup(session, {
         groupId: item.id,
@@ -222,7 +266,12 @@ export async function deleteGroupChat(session: any, groupId: any, chatId: any, e
 }
 
 export async function createGroupChat(session: any, groupId: any, chatId: any, expectedRevision: any) {
-    const item = await readGroup(session, groupId);
+    return reserveGroupChat(session, groupId, chatId, expectedRevision, false);
+}
+
+/** A fresh source chat must stay headerless until member greetings are staged. */
+export function reserveGroupChat(session: any, groupId: string, chatId: string, expectedRevision: string, fresh: boolean) {
+    const item = readGroup(session, groupId);
     const { id, file } = chatPath(session, chatId);
     const groupFile = groupPath(session, item.id).file;
     if (!expectedRevision || item.revision !== expectedRevision || revision(fs.readFileSync(groupFile)) !== expectedRevision) {
@@ -231,6 +280,10 @@ export async function createGroupChat(session: any, groupId: any, chatId: any, e
     if (fs.existsSync(file)) throw new ApiError(409, 'conflict', 'Group chat ID already exists.');
     assertChatIdle(session.handle, item.id, id, session.directories, 'group');
     const attached = item.group.chats.includes(id);
+    if (fresh) {
+        if (attached) throw new ApiError(409, 'conflict', 'Group chat ID is already attached.');
+        assertExclusiveGroupChat(session, item, id);
+    }
     if (!attached && item.group.chats.length >= 256) throw new ApiError(400, 'validation', 'Group has too many chats.');
     fs.mkdirSync(session.directories.groupChats, { recursive: true });
     let descriptor;
@@ -242,7 +295,7 @@ export async function createGroupChat(session: any, groupId: any, chatId: any, e
     }
     try {
         try {
-            fs.writeFileSync(descriptor, JSON.stringify({ chat_metadata: {}, user_name: 'unused', character_name: 'unused' }) + '\n');
+            if (!fresh) fs.writeFileSync(descriptor, JSON.stringify({ chat_metadata: {}, user_name: 'unused', character_name: 'unused' }) + '\n');
             fs.fsyncSync(descriptor);
         } finally {
             fs.closeSync(descriptor);
@@ -264,14 +317,31 @@ export async function readGroupChat(session: any, groupId: any, chatId: any, pag
     return { groupId: item.id, chatId, ...pageChat(parseGroupChat(file), paging) };
 }
 
-export async function readGroupChatSnapshot(session: any, groupId: string, chatId: string) {
-    const item = await readGroup(session, groupId);
+/** Exact selected group attachment plus strict transcript snapshot; never selects a speaker. */
+export function readGroupConversation(session: any, groupId: string, chatId: string, includeHeader = true, onReadBytes?: (bytes: number) => void) {
+    const item = readGroup(session, groupId);
     const { id, file } = chatPath(session, chatId);
     if (!item.group.chats.includes(id)) throw new ApiError(404, 'not_found', 'Group chat is not attached to this group.');
-    return { groupId: item.id, chatId: id, ...readTranscriptSnapshot(session.directories.groupChats, file, true) };
+    const snapshot = { groupId: item.id, chatId: id, ...readTranscriptSnapshot(session.directories.groupChats, file, true, includeHeader, onReadBytes) };
+    return { group: { ...item.group, id: item.id }, groupRevision: item.revision, file, snapshot };
 }
 
-async function messageCharacter(session: any, characters: any, message: any, historicalCards = new Map()) {
+export type GroupConversation = ReturnType<typeof readGroupConversation>;
+
+export async function readGroupChatSnapshot(session: any, groupId: string, chatId: string, includeHeader = false, onReadBytes?: (bytes: number) => void): Promise<any> {
+    return readGroupConversation(session, groupId, chatId, includeHeader, onReadBytes).snapshot;
+}
+
+export async function readReferencedGroupChatSnapshot(session: any, chatId: any, onReadBytes?: (bytes: number) => void): Promise<any> {
+    const id = requireSafeId(chatId, 'groupChatId');
+    const groups = await listGroups(session);
+    if (groups.some((group: any) => group.invalid)) throw new ApiError(409, 'conflict', 'Cannot resolve group chat while a group descriptor is invalid.');
+    const group = groups.find((entry: any) => entry.group.chats.includes(id));
+    if (!group) throw new ApiError(404, 'not_found', 'Group chat is not attached to any group.');
+    return readGroupChatSnapshot(session, group.id, id, true, onReadBytes);
+}
+
+export async function resolveGroupMessageCharacter(session: any, characters: any, message: any, historicalCards = new Map()) {
     let characterIndex = characters.findIndex((character: any) => character.avatar === message.original_avatar);
     if (characterIndex < 0 && !message.is_user && !message.original_avatar) characterIndex = characters.findIndex((character: any) => character.name === message.name);
     if (characterIndex < 0 && message.is_user && characters.length) characterIndex = 0;
@@ -304,7 +374,9 @@ export async function renderGroupChat(session: any, groupId: any, chatId: any, o
     const item = await readGroup(session, groupId);
     const { id, file } = chatPath(session, chatId);
     if (!item.group.chats.includes(id) || !fs.existsSync(file)) throw new ApiError(404, 'not_found', 'Group chat not found.');
-    const original = parseGroupChat(file);
+    const digest = crypto.createHash('sha256');
+    const original = parseGroupChat(file, digest);
+    const revision = digest.digest('hex');
     const headerless = !original.length || !Object.hasOwn(original[0], 'chat_metadata');
     const chat = headerless ? [{ chat_metadata: {} }, ...original] : original;
     const page = pageChat(original, options);
@@ -313,7 +385,7 @@ export async function renderGroupChat(session: any, groupId: any, chatId: any, o
     const historicalCards = new Map(), contexts = [], contextIndexes = new Map();
     for (const message of page.messages) {
         if (typeof message.mes !== 'string') continue;
-        const { character, characterIndex, messageCharacters, missingSpeaker } = await messageCharacter(session, characters, message, historicalCards);
+        const { character, characterIndex, messageCharacters, missingSpeaker } = await resolveGroupMessageCharacter(session, characters, message, historicalCards);
         if (missingSpeaker) warnings.push('The message character is unavailable; character-scoped display rules cannot be applied.');
         const contextKey = JSON.stringify([character.avatar, character.name, characterIndex, missingSpeaker]);
         let contextIndex = contextIndexes.get(contextKey);
@@ -332,11 +404,11 @@ export async function renderGroupChat(session: any, groupId: any, chatId: any, o
     }) : [];
     for (const [index, result] of results.entries()) {
         const view = result.messages[0];
-        views.push({ index: rows[index].index, display: view.display, displayReasoning: view.displayReasoning });
+        views.push({ index: rows[index].index, display: view.display, displayReasoning: view.displayReasoning, html: view.html, reasoningHtml: view.reasoningHtml });
         warnings.push(...result.warnings);
         if (result.discardedVariableEffects) warnings.push('Display regex proposed variable changes; transcript reads never save these effects.');
     }
-    return { groupId: item.id, chatId: id, ...page, views, warnings: [...new Set(warnings)] };
+    return { groupId: item.id, chatId: id, revision, headerPresent: !headerless, formattingPolicy: NATIVE_MARKDOWN_POLICY.name, ...page, views, warnings: [...new Set(warnings)] };
 }
 
 export async function selectGroupSwipe(session: any, groupId: any, chatId: any, index: any, swipeId: any, expectedMessage: any) {
@@ -394,7 +466,7 @@ export async function editGroupMessage(session: any, groupId: any, chatId: any, 
     delete expected.index;
     if (!isDeepStrictEqual(entry, expected)) throw new ApiError(409, 'conflict', 'Message changed. Reload before editing.');
     const characters = await loadGroupCharacters(session, item.group);
-    const { character, characterIndex, messageCharacters, missingSpeaker } = await messageCharacter(session, characters, entry);
+    const { character, characterIndex, messageCharacters, missingSpeaker } = await resolveGroupMessageCharacter(session, characters, entry);
     const headerless = !original.length || !Object.hasOwn(original[0], 'chat_metadata');
     const chat = headerless ? [{ chat_metadata: {} }, ...structuredClone(original)] : structuredClone(original);
     const messageIndex = index + (headerless ? 1 : 0);
@@ -426,12 +498,14 @@ export async function editGroupMessage(session: any, groupId: any, chatId: any, 
     return { groupId: item.id, chatId: id, index: headerless && result.macroEffects?.localDirty ? index + 1 : index };
 }
 
-export function parseGroupChat(file: any) {
+export function parseGroupChat(file: any, digest?: crypto.Hash) {
     let chat;
     try {
-        const text = new TextDecoder('utf-8', { fatal: true }).decode(fs.readFileSync(file));
+        const bytes = fs.readFileSync(file);
+        const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
         chat = text.split('\n').filter(line => line.trim()).map(line => JSON.parse(line));
         if (chat.some(row => !row || typeof row !== 'object' || Array.isArray(row))) throw new Error('Invalid row');
+        digest?.update(bytes);
     } catch { throw new ApiError(422, 'storage', 'Group chat contains unreadable transcript data.'); }
     if (chat.length && Object.hasOwn(chat[0], 'chat_metadata') && (!chat[0].chat_metadata || typeof chat[0].chat_metadata !== 'object' || Array.isArray(chat[0].chat_metadata))) {
         throw new ApiError(422, 'storage', 'Group chat metadata header is invalid.');

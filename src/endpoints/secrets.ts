@@ -234,6 +234,15 @@ export class SecretManager {
         return secret.id;
     }
 
+    /** Replace a managed secret document atomically, removing its obsolete values. */
+    replaceSecret(key: string, value: string, label: string) {
+        const secrets = this._readSecretsFile();
+        const id = uuidv4();
+        secrets[key] = [{ id, value, label, active: true }];
+        this._writeSecretsFile(secrets);
+        return id;
+    }
+
     /**
      * Deletes a secret from the secrets file by its ID
      * @param {string} key Secret key

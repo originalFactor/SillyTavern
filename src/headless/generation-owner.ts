@@ -34,6 +34,26 @@ function liveOwner(claim: any) {
 }
 const occupied = (error: any) => ['EEXIST', 'ENOTEMPTY', 'ENOTDIR', 'EISDIR'].includes(error.code);
 
+function publishClaim(candidate: string, target: string) {
+    // Windows can replace a legacy file with a directory. Inspect existing
+    // claims instead; cooperating writers publish nonempty directories, which
+    // cannot overwrite each other even if they race this check.
+    try {
+        fs.lstatSync(target);
+    } catch (error: any) {
+        if (error.code !== 'ENOENT') throw error;
+        try { fs.renameSync(candidate, target); } catch (error: any) {
+            // Windows reports an occupied directory as EPERM.
+            if (process.platform === 'win32' && error.code === 'EPERM' && fs.existsSync(target)) {
+                throw Object.assign(new Error('Generation claim already exists.'), { code: 'EEXIST' });
+            }
+            throw error;
+        }
+        return;
+    }
+    throw Object.assign(new Error('Generation claim already exists.'), { code: 'EEXIST' });
+}
+
 /** Rename a fully prepared nonempty directory: Android blocks hard links. */
 export function acquireGenerationOwner(root: any) {
     root = path.resolve(root);
@@ -51,13 +71,13 @@ export function acquireGenerationOwner(root: any) {
     const metadata = { pid: process.pid, nonce, boot: bootIdentity(), start: processIdentity(process.pid) };
     durableJson(path.join(owner, 'owner.json'), metadata);
     try {
-        try { fs.renameSync(owner, claim); } catch (error) {
+        try { publishClaim(owner, claim); } catch (error) {
             if (!occupied(error)) throw error;
             if (liveOwner(claim)) throw new ApiError(409, 'conflict', 'Another live process owns this companion generation directory.');
             // A nonempty recovery directory cannot be overwritten by another
             // rename. Interrupted recovery is retained for explicit inspection.
             durableJson(path.join(guardCandidate, 'owner.json'), metadata);
-            try { fs.renameSync(guardCandidate, reclaim); } catch {
+            try { publishClaim(guardCandidate, reclaim); } catch {
                 throw new ApiError(409, 'conflict', 'Generation owner recovery is already in progress or requires inspection.');
             }
             syncDirectory(root);
@@ -69,7 +89,7 @@ export function acquireGenerationOwner(root: any) {
                     syncDirectory(root);
                     fs.rmSync(stale, { recursive: true });
                 }
-                try { fs.renameSync(owner, claim); } catch {
+                try { publishClaim(owner, claim); } catch {
                     throw new ApiError(409, 'conflict', 'Generation ownership changed while starting the backend.');
                 }
                 syncDirectory(root);

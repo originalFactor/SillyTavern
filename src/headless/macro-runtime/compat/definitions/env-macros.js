@@ -3,7 +3,7 @@ import { MacroRegistry, MacroCategory, MacroValueType } from '../engine/MacroReg
 import { isMobile } from '../../platform.js';
 import { parseMesExamples, main_api } from '../../platform.js';
 import { power_user } from '../../platform.js';
-import { formatInstructModeExamples } from '../../platform.js';
+import { formatInstructModeExamples, getUserAvatarPath, getCharAvatarPath } from '../../platform.js';
 
 /** @typedef {import('../engine/MacroEnv.types.js').MacroEnv} MacroEnv */
 
@@ -26,6 +26,20 @@ export function registerEnvMacros() {
         description: 'The character\'s name.',
         returns: 'Character name.',
         handler: ({ env }) => env.names.char,
+    });
+
+    MacroRegistry.registerMacro('userAvatarPath', {
+        category: MacroCategory.CHARACTER,
+        description: 'The current Persona avatar path.',
+        returns: 'Persona avatar path.',
+        handler: () => getUserAvatarPath(),
+    });
+
+    MacroRegistry.registerMacro('charAvatarPath', {
+        category: MacroCategory.CHARACTER,
+        description: 'The current character avatar path.',
+        returns: 'Character avatar path.',
+        handler: () => getCharAvatarPath(),
     });
 
     MacroRegistry.registerMacro('group', {

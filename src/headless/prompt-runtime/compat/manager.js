@@ -221,7 +221,7 @@ export class PromptCollection {
     }
 }
 export class NativePromptManager {
-    constructor(settings, tokenHandler) { this.serviceSettings=settings; this.tokenHandler=tokenHandler; this.activeCharacter={id:100001}; }
+    constructor(settings, tokenHandler) { this.serviceSettings=settings; this.tokenHandler=tokenHandler; this.activeCharacter={id:100001}; this.configuration={toggleDisabled:[]}; }
     getActiveGroupCharacters() {
         // ToDo: Ideally, this should return the actual characters.
         return (this.activeCharacter?.group?.members || []).map(member => member && member.substring(0, member.lastIndexOf('.')));
@@ -235,10 +235,31 @@ export class NativePromptManager {
     getPromptById(identifier) {
         return this.serviceSettings.prompts.find(item => item && item.identifier === identifier) ?? null;
     }
+    getPromptIndexById(identifier) {
+        return this.serviceSettings.prompts.findIndex(item => item.identifier === identifier) ?? null;
+    }
+    getPromptsForCharacter(character, onlyEnabled = false) {
+        return this.getPromptOrderForCharacter(character)
+            .map(item => true === onlyEnabled ? (true === item.enabled ? this.getPromptById(item.identifier) : null) : this.getPromptById(item.identifier))
+            .filter(prompt => null !== prompt);
+    }
     isPromptDisabledForActiveCharacter(identifier) {
         const promptOrderEntry = this.getPromptOrderEntry(this.activeCharacter, identifier);
         if (promptOrderEntry) return !promptOrderEntry.enabled;
         return false;
+    }
+    isPromptInspectionAllowed(_prompt) {
+        return true;
+    }
+    isPromptDeletionAllowed(prompt) {
+        return false === prompt.system_prompt;
+    }
+    isPromptEditAllowed(prompt) {
+        return ['charDescription', 'charPersonality', 'scenario', 'personaDescription', 'worldInfoBefore', 'worldInfoAfter'].includes(prompt.identifier) || !prompt.marker;
+    }
+    isPromptToggleAllowed(prompt) {
+        const forceToggle = ['charDescription', 'charPersonality', 'scenario', 'personaDescription', 'worldInfoBefore', 'worldInfoAfter', 'main', 'chatHistory', 'dialogueExamples'];
+        return !(prompt.marker && !forceToggle.includes(prompt.identifier)) && !this.configuration.toggleDisabled.includes(prompt.identifier);
     }
     preparePrompt(prompt, original = null) {
         const groupMembers = this.getActiveGroupCharacters();

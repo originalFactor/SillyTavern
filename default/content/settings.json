@@ -196,6 +196,8 @@
         "enableZenSliders": false,
         "ui_mode": 1,
         "forbid_external_media": true,
+        "external_media_allowed_overrides": [],
+        "external_media_forbidden_overrides": [],
         "stscript": {
             "parser": {
                 "flags": {
@@ -462,6 +464,7 @@
         "top_p_openai": 1,
         "top_k_openai": 0,
         "stream_openai": true,
+        "tool_call_recurse_limit": 5,
         "openai_max_context": 4095,
         "openai_max_tokens": 300,
         "prompts": [

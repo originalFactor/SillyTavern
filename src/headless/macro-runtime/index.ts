@@ -9,9 +9,11 @@ import * as instruct from './compat/instruct.js';
 import { initMacros } from './compat/legacy.js';
 import { activate, activeFrame, installRuntime, moment } from './platform.js';
 import { ApiError } from '../contract.js';
+import { registerAuthorsNoteMacros } from './authors-note.js';
 
 installRuntime({ script, groupCards, variables, utils, instruct, engine: MacroEngine, envBuilder: MacroEnvBuilder });
 initMacros();
+registerAuthorsNoteMacros();
 const execute = MacroRegistry.executeMacro.bind(MacroRegistry);
 MacroRegistry.executeMacro = (call, options) => {
     const frame = activeFrame();

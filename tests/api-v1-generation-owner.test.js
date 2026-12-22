@@ -28,16 +28,26 @@ describe('companion process generation lease', () => {
         expect(recovered.status).toBe(0);
         expect(recovered.stdout).toContain('owned');
     });
-    test('does not treat a recycled PID with another start identity as its old owner', () => {
+    (process.platform === 'linux' ? test : test.skip)('does not treat a recycled PID with another start identity as its old owner', () => {
         fs.writeFileSync(path.join(root, '.generation-owner.lock'), JSON.stringify({ pid: process.pid, nonce: 'old', start: 'not-this-process' }));
         expect(() => acquireGenerationOwner(root)).not.toThrow();
         const current = JSON.parse(fs.readFileSync(path.join(root, '.generation-owner.lock', 'owner.json'), 'utf8'));
         expect(current.nonce).not.toBe('old');
     });
     test('an interrupted reclaimer fails closed instead of racing a new owner', () => {
-        fs.writeFileSync(path.join(root, '.generation-owner.lock'), JSON.stringify({ pid: process.pid, nonce: 'old', start: 'not-this-process' }));
+        const stopped = spawnSync(process.execPath, ['-e', ''], { encoding: 'utf8' });
+        expect(stopped.status).toBe(0);
+        fs.writeFileSync(path.join(root, '.generation-owner.lock'), JSON.stringify({ pid: stopped.pid, nonce: 'old' }));
         fs.writeFileSync(path.join(root, '.generation-owner.reclaim'), 'interrupted');
         expect(() => acquireGenerationOwner(root)).toThrow('requires inspection');
+        expect(fs.readFileSync(path.join(root, '.generation-owner.reclaim'), 'utf8')).toBe('interrupted');
+    });
+    test('preserves a legacy file claim belonging to a live process', () => {
+        const claim = path.join(root, '.generation-owner.lock');
+        const original = JSON.stringify({ pid: process.pid, nonce: 'live' });
+        fs.writeFileSync(claim, original);
+        expect(() => acquireGenerationOwner(root)).toThrow('Another live process');
+        expect(fs.readFileSync(claim, 'utf8')).toBe(original);
     });
     test('a current owner detects replacement of its canonical claim', () => {
         acquireGenerationOwner(root);

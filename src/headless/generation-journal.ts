@@ -13,6 +13,14 @@ const indexName = (userKey: any, clientRequestId: any) => `client-${crypto.creat
 export const storageFailure = () => new ApiError(503, 'storage', 'Generation storage could not be verified or synchronized. Inspect the chat; do not automatically repeat the request.');
 
 export function syncDirectory(directory: any) {
+    // Node cannot fsync directory handles on Windows. Validate the directory
+    // there, but retain file fsyncs and atomic replacement in durableJson.
+    // POSIX (including Android) must still synchronize directory entries.
+    if (process.platform === 'win32') {
+        const stat = fs.lstatSync(directory);
+        if (stat.isSymbolicLink() || !stat.isDirectory()) throw storageFailure();
+        return;
+    }
     const fd = fs.openSync(directory, 'r');
     try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
 }

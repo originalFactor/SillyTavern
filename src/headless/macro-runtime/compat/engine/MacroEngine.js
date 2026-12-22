@@ -4,6 +4,7 @@ import { MacroCstWalker } from './MacroCstWalker.js';
 import { MacroRegistry, MacroValueType } from './MacroRegistry.js';
 import { logMacroGeneralError, logMacroInternalError, logMacroRuntimeWarning, logMacroSyntaxWarning } from './MacroDiagnostics.js';
 import { ELSE_MARKER } from '../definitions/core-macros.js';
+import { activeFrame } from '../../platform.js';
 
 /** @typedef {import('./MacroCstWalker.js').MacroCall} MacroCall */
 /** @typedef {import('./MacroEnv.types.js').MacroEnv} MacroEnv */
@@ -214,6 +215,7 @@ class MacroEngine {
         }
 
         // If not, check if the macro exists and is registered
+        defOverride ??= activeFrame()?.scriptMacros?.modernMacros.resolve(name);
         if (!defOverride && !MacroRegistry.hasMacro(name)) {
             return raw; // Unknown macro: keep macro syntax, but nested macros inside rawInner are already resolved.
         }

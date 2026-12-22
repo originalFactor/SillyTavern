@@ -1,5 +1,5 @@
 // Maintained manually from the upstream compatibility sources.
-import { SillyTavern } from '../../platform.js';
+import { activeFrame, SillyTavern } from '../../platform.js';
 /** @typedef {import('chevrotain').CstNode} CstNode */
 /** @typedef {import('chevrotain').IToken} IToken */
 /** @typedef {import('./MacroEnv.types.js').MacroEnv} MacroEnv */
@@ -409,9 +409,14 @@ class MacroCstWalker {
         const argumentsNode = /** @type {CstNode?} */ ((bodyChildren.arguments || [])[0]);
         const argumentNodes = /** @type {CstNode[]} */ (argumentsNode?.children?.argument || []);
 
-        // Check if this macro has delayArgResolution flag - if so, skip nested macro evaluation
-        const macroDef = MacroRegistry.getMacro(name);
-        const delayArgResolution = macroDef?.delayArgResolution === true;
+        // Runtime-local definitions are resolved before the shared registry by MacroEngine.
+        // Decide laziness here, before a nested argument can already have changed variables.
+        const key = name.toLowerCase();
+        const dynamic = Object.hasOwn(env.dynamicMacros, key) ? env.dynamicMacros[key] : undefined;
+        const overrides = ['string', 'number', 'boolean', 'function'].includes(typeof dynamic)
+            || (dynamic && typeof dynamic === 'object' && typeof dynamic.handler === 'function');
+        const macroDef = overrides ? dynamic : activeFrame()?.scriptMacros?.modernMacros.resolve(name) ?? MacroRegistry.getMacro(name);
+        const delayArgResolution = typeof macroDef === 'object' && macroDef?.delayArgResolution === true;
 
         /** @type {string[]} */
         const args = [];

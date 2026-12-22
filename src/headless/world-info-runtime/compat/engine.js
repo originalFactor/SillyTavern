@@ -1,5 +1,6 @@
 // Maintained manually from the upstream compatibility sources.
 import { world_info, selected_world_info, world_info_depth, world_info_min_activations, world_info_min_activations_depth_max, world_info_include_names, world_info_recursive, world_info_case_sensitive, world_info_match_whole_words, world_info_use_group_scoring, world_info_character_strategy, world_info_max_recursion_steps, chat_metadata, characters, this_chid, power_user, extension_settings, extension_prompt_roles, getContext, getCharaFilename, loadWorldInfo, eventSource, event_types, getStringHash, escapeRegex, getExtensionPromptByName, substituteParams, getTagKeyForEntity, getRegexedString, regex_placement, shouldWIAddPrompt, NOTE_MODULE_NAME, metadata_keys, diagnosticConsole as console, Math } from '../platform.js';
+import { world_info_budget, world_info_budget_cap, world_info_overflow_alert, getTokenCountAsync, toastr } from '../platform.js';
 export const world_info_insertion_strategy = {
     evenly: 0,
     character_first: 1,
@@ -353,6 +354,10 @@ export class WorldInfoTimedEffects {
      */
     #isDryRun = false;
 
+    // Capture this scan's metadata; a parent-thread callback must never borrow
+    // another evaluation's platform frame.
+    #metadata;
+
     /**
      * Buffer for active timed effects.
      * @type {Record<TimedEffectType, WIScanEntry[]>}
@@ -380,7 +385,7 @@ export class WorldInfoTimedEffects {
 
             const key = this.#getEntryKey(entry);
             const effect = this.#getEntryTimedEffect('cooldown', entry, true);
-            chat_metadata.timedWorldInfo.cooldown[key] = effect;
+            this.#metadata.timedWorldInfo.cooldown[key] = effect;
             console.log(`[WI] Adding cooldown entry ${key} on ended sticky: start=${effect.start}, end=${effect.end}, protected=${effect.protected}`);
             // Set the cooldown immediately for this evaluation
             this.#buffer.cooldown.push(entry);
@@ -404,31 +409,44 @@ export class WorldInfoTimedEffects {
      * @param {WIScanEntry[]} entries Array of entries
      * @param {boolean} isDryRun Whether the operation is a dry run
      */
-    constructor(chat, entries, isDryRun = false) {
+    constructor(chat, entries, isDryRun = false, metadata = chat_metadata) {
         this.#chat = chat;
         this.#entries = entries;
         this.#isDryRun = isDryRun;
+        this.#metadata = metadata;
         this.#ensureChatMetadata();
+    }
+
+    /** Serializable private state, retaining all entry and metadata aliases. */
+    callbackState() {
+        return { chat: this.#chat, entries: this.#entries, isDryRun: this.#isDryRun, buffer: this.#buffer, metadata: { timedWorldInfo: this.#metadata.timedWorldInfo } };
+    }
+
+    /** Reconstitute synchronous source methods over the transferred scan state. */
+    static fromCallbackState(state) {
+        const manager = new WorldInfoTimedEffects(state.chat, state.entries, state.isDryRun, state.metadata);
+        manager.#buffer = state.buffer;
+        return manager;
     }
 
     /**
      * Verify correct structure of chat metadata.
      */
     #ensureChatMetadata() {
-        if (!chat_metadata.timedWorldInfo) {
-            chat_metadata.timedWorldInfo = {};
+        if (!this.#metadata.timedWorldInfo) {
+            this.#metadata.timedWorldInfo = {};
         }
 
         ['sticky', 'cooldown'].forEach(type => {
             // Ensure the property exists and is an object
-            if (!chat_metadata.timedWorldInfo[type] || typeof chat_metadata.timedWorldInfo[type] !== 'object') {
-                chat_metadata.timedWorldInfo[type] = {};
+            if (!this.#metadata.timedWorldInfo[type] || typeof this.#metadata.timedWorldInfo[type] !== 'object') {
+                this.#metadata.timedWorldInfo[type] = {};
             }
 
             // Clean up invalid entries
-            Object.entries(chat_metadata.timedWorldInfo[type]).forEach(([key, value]) => {
+            Object.entries(this.#metadata.timedWorldInfo[type]).forEach(([key, value]) => {
                 if (!value || typeof value !== 'object') {
-                    delete chat_metadata.timedWorldInfo[type][key];
+                    delete this.#metadata.timedWorldInfo[type][key];
                 }
             });
         });
@@ -476,14 +494,14 @@ export class WorldInfoTimedEffects {
      */
     #checkTimedEffectOfType(type, buffer, onEnded) {
         /** @type {[string, WITimedEffect][]} */
-        const effects = Object.entries(chat_metadata.timedWorldInfo[type]);
+        const effects = Object.entries(this.#metadata.timedWorldInfo[type]);
         for (const [key, value] of effects) {
             console.log(`[WI] Processing ${type} entry ${key}`, value);
             const entry = this.#entries.find(x => String(this.#getEntryHash(x)) === String(value.hash));
 
             if (this.#chat.length <= Number(value.start) && !value.protected) {
                 console.log(`[WI] Removing ${type} entry ${key} from timedWorldInfo: chat not advanced`, value);
-                delete chat_metadata.timedWorldInfo[type][key];
+                delete this.#metadata.timedWorldInfo[type][key];
                 continue;
             }
 
@@ -491,7 +509,7 @@ export class WorldInfoTimedEffects {
             if (!entry) {
                 if (this.#chat.length >= Number(value.end)) {
                     console.log(`[WI] Removing ${type} entry from timedWorldInfo: entry not found and interval passed`, entry);
-                    delete chat_metadata.timedWorldInfo[type][key];
+                    delete this.#metadata.timedWorldInfo[type][key];
                 }
                 continue;
             }
@@ -499,13 +517,13 @@ export class WorldInfoTimedEffects {
             // Ignore invalid entries (not configured for timed effects)
             if (!entry[type]) {
                 console.log(`[WI] Removing ${type} entry from timedWorldInfo: entry not ${type}`, entry);
-                delete chat_metadata.timedWorldInfo[type][key];
+                delete this.#metadata.timedWorldInfo[type][key];
                 continue;
             }
 
             if (this.#chat.length >= Number(value.end)) {
                 console.log(`[WI] Removing ${type} entry from timedWorldInfo: ${type} interval passed`, entry);
-                delete chat_metadata.timedWorldInfo[type][key];
+                delete this.#metadata.timedWorldInfo[type][key];
                 if (typeof onEnded === 'function') {
                     onEnded(entry);
                 }
@@ -557,7 +575,7 @@ export class WorldInfoTimedEffects {
         }
 
         const key = this.#getEntryKey(entry);
-        return chat_metadata.timedWorldInfo[type][key];
+        return this.#metadata.timedWorldInfo[type][key];
     }
 
     /**
@@ -573,9 +591,9 @@ export class WorldInfoTimedEffects {
 
         const key = this.#getEntryKey(entry);
 
-        if (!chat_metadata.timedWorldInfo[type][key]) {
+        if (!this.#metadata.timedWorldInfo[type][key]) {
             const effect = this.#getEntryTimedEffect(type, entry, false);
-            chat_metadata.timedWorldInfo[type][key] = effect;
+            this.#metadata.timedWorldInfo[type][key] = effect;
 
             console.log(`[WI] Adding ${type} entry ${key}: start=${effect.start}, end=${effect.end}, protected=${effect.protected}`);
         }
@@ -608,11 +626,11 @@ export class WorldInfoTimedEffects {
         }
 
         const key = this.#getEntryKey(entry);
-        delete chat_metadata.timedWorldInfo[type][key];
+        delete this.#metadata.timedWorldInfo[type][key];
 
         if (newState) {
             const effect = this.#getEntryTimedEffect(type, entry, false);
-            chat_metadata.timedWorldInfo[type][key] = effect;
+            this.#metadata.timedWorldInfo[type][key] = effect;
             console.log(`[WI] Adding ${type} entry ${key}: start=${effect.start}, end=${effect.end}, protected=${effect.protected}`);
         }
     }
@@ -828,14 +846,7 @@ export async function getSortedEntries() {
         // Chat lore always goes first, then persona lore, then the rest
         entries = [...chatLore.sort(sortFn), ...personaLore.sort(sortFn), ...entries];
 
-        // Calculate hash and parse decorators. Split maps to preserve old hashes.
-        entries = entries.map((entry) => {
-            const [decorators, content] = parseDecorators(entry.content || '');
-            return { ...entry, decorators, content };
-        }).map((entry) => {
-            const hash = getStringHash(JSON.stringify(entry));
-            return { ...entry, hash };
-        });
+        entries = entries.map(prepareWorldInfoScanEntry);
 
         console.debug(`[WI] Found ${entries.length} world lore entries. Sorted by strategy`, Object.entries(world_info_insertion_strategy).find((x) => x[1] === world_info_character_strategy));
 
@@ -845,6 +856,14 @@ export async function getSortedEntries() {
         throw e;
     }
 }
+
+// Slash timers must use the scanner's post-decorator hash and property order.
+export function prepareWorldInfoScanEntry(entry) {
+    const [decorators, content] = parseDecorators(entry.content || '');
+    const decorated = { ...entry, decorators, content };
+    return { ...decorated, hash: getStringHash(JSON.stringify(decorated)) };
+}
+
 
 export function parseDecorators(content) {
     /**
@@ -915,10 +934,13 @@ export async function checkWorldInfo(chat, maxContext, isDryRun, globalScanData 
 
     /** @type {scan_state} */
     let scanState = scan_state.INITIAL;
+    let token_budget_overflowed = false;
     let count = 0;
     let allActivatedEntries = new Map();
     let failedProbabilityChecks = new Set();
     let allActivatedText = '';
+    let budget = Math.round(world_info_budget * maxContext / 100) || 1;
+    if (world_info_budget_cap > 0 && budget > world_info_budget_cap) budget = world_info_budget_cap;
 
     const sortedEntries = await getSortedEntries();
     const timedEffects = new WorldInfoTimedEffects(chat, sortedEntries, isDryRun);
@@ -1186,12 +1208,19 @@ export async function checkWorldInfo(chat, maxContext, isDryRun, globalScanData 
 
 
         let newContent = '';
+        const textToScanTokens = await getTokenCountAsync(allActivatedText);
         filterByInclusionGroups(newEntries, allActivatedEntries, buffer, scanState, timedEffects);
 
         console.debug('[WI] --- PROBABILITY CHECKS ---');
         !newEntries.length && console.debug('[WI] No probability checks to do');
+        let ignoresBudget = newEntries.filter(e => e.ignoreBudget).length;
 
         for (const entry of newEntries) {
+            ignoresBudget -= (entry.ignoreBudget ? 1 : 0);
+            if (token_budget_overflowed && !entry.ignoreBudget) {
+                if (ignoresBudget > 0) continue;
+                break;
+            }
 
             function verifyProbability() {
                 // If we don't need to roll, it's always true
@@ -1225,6 +1254,13 @@ export async function checkWorldInfo(chat, maxContext, isDryRun, globalScanData 
             // Substitute macros inline, for both this checking and also future processing
             entry.content = substituteParams(entry.content);
             newContent += `${entry.content}\n`;
+            if (!entry.ignoreBudget && (textToScanTokens + (await getTokenCountAsync(newContent))) >= budget) {
+                if (!token_budget_overflowed) {
+                    if (world_info_overflow_alert) toastr.warning(`World info budget reached after ${allActivatedEntries.size} entries.`, 'World Info');
+                    token_budget_overflowed = true;
+                }
+                continue;
+            }
 
             allActivatedEntries.set(`${entry.world}.${entry.uid}`, entry);
             console.debug(`[WI] Entry ${entry.uid} activation successful, adding to prompt`, entry);
@@ -1262,7 +1298,7 @@ export async function checkWorldInfo(chat, maxContext, isDryRun, globalScanData 
 
         // If scanning is planned to stop, but min activations is set and not satisfied, check if we should continue
         const minActivationsNotSatisfied = world_info_min_activations > 0 && (allActivatedEntries.size < world_info_min_activations);
-        if (!nextScanState && minActivationsNotSatisfied) {
+        if (!nextScanState && !token_budget_overflowed && minActivationsNotSatisfied) {
             console.debug('[WI] --- MIN ACTIVATIONS CHECK ---');
 
             let over_max = (
@@ -1320,6 +1356,7 @@ export async function checkWorldInfo(chat, maxContext, isDryRun, globalScanData 
                 availableLevels: availableRecursionDelayLevels,
                 currentLevel: currentRecursionDelayLevel,
             },
+            budget: { current: budget, overflowed: token_budget_overflowed },
             timedEffects,
         };
         await eventSource.emit(event_types.WORLDINFO_SCAN_DONE, args);
@@ -1332,6 +1369,8 @@ export async function checkWorldInfo(chat, maxContext, isDryRun, globalScanData 
         }
         allActivatedText = args.activated.text;
         currentRecursionDelayLevel = args.recursionDelay.currentLevel;
+        budget = args.budget.current;
+        token_budget_overflowed = args.budget.overflowed;
     }
 
     console.debug('[WI] --- BUILDING PROMPT ---');
@@ -1608,7 +1647,8 @@ export function convertCharacterBook(characterBook) {
             entry.id = index;
         }
 
-        result.entries[entry.id] = {
+        // Treat source IDs as data, including __proto__, while retaining last-ID wins.
+        Object.defineProperty(result.entries, entry.id, { enumerable: true, configurable: true, writable: true, value: {
             ...newWorldInfoEntryTemplate,
             uid: entry.id,
             key: entry.keys,
@@ -1651,7 +1691,8 @@ export function convertCharacterBook(characterBook) {
             matchCreatorNotes: entry.extensions?.match_creator_notes ?? false,
             extensions: entry.extensions ?? {},
             triggers: entry.extensions?.triggers || [],
-        };
+            ignoreBudget: entry.extensions?.ignore_budget ?? false,
+        } });
     });
 
     return result;
@@ -1669,6 +1710,7 @@ export const newWorldInfoEntryDefinition = {
     order: { default: 100, type: 'number' },
     position: { default: 0, type: 'number' },
     disable: { default: false, type: 'boolean' },
+    ignoreBudget: { default: false, type: 'boolean' },
     excludeRecursion: { default: false, type: 'boolean' },
     preventRecursion: { default: false, type: 'boolean' },
     matchPersonaDescription: { default: false, type: 'boolean' },

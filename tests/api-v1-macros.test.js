@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, test } from '@jest/globals';
 import { createMacroChat, createMacroContext, persistMacroEffects } from '../dist/src/headless/macros.js';
-import { buildPrompt } from '../dist/src/headless/prompt.js';
+import { buildPrompt, runNativeText } from '../dist/src/headless/prompt.js';
 import { readChat, readSettings, writeChat, writeSettings } from '../dist/src/headless/session.js';
 
 const roots = [];
@@ -14,7 +14,7 @@ function fixture(experimental = true) {
     const directories = { root, worlds: path.join(root, 'worlds') };
     fs.mkdirSync(directories.worlds);
     const settings = {
-        main_api: 'openai', oai_settings: { chat_completion_source: 'custom', custom_model: 'fixture', custom_url: 'http://127.0.0.1:3999/v1', openai_max_context: 4096, openai_max_tokens: 100, prompts: [{ identifier: 'main', content: 'Speak as {{char}}' }] },
+        main_api: 'openai', user_avatar: 'reader.png', oai_settings: { chat_completion_source: 'custom', custom_model: 'fixture', custom_url: 'http://127.0.0.1:3999/v1', openai_max_context: 4096, openai_max_tokens: 100, prompts: [{ identifier: 'main', content: 'Speak as {{char}}' }] },
         power_user: { experimental_macro_engine: experimental, context: { story_string: '{{description}}' } },
         extension_settings: { variables: { global: { shared: 'old' } }, unrelated: { preserve: true } },
     };
@@ -31,6 +31,45 @@ function fixture(experimental = true) {
 afterEach(() => roots.splice(0).forEach(root => fs.rmSync(root, { recursive: true, force: true })));
 
 describe('source-derived native macro runtime', () => {
+    test.each([true, false])('engine=%s reads Author note macros without composition, enable flags or cross-frame leakage', async engine => {
+        const { session, character, chat, options } = fixture(engine);
+        session.settings.extension_settings.note = { default: 'Account default', chara: [
+            { name: 'Aria', prompt: 'Wrong prefix' }, { name: 'Aria.long', prompt: 'Disabled character note', useChara: false },
+        ] };
+        session.extensionSettings = session.settings.extension_settings;
+        chat[0].chat_metadata.note_prompt = 'Chat note';
+        const text = '{{authorsNote}}|{{charAuthorsNote}}|{{defaultAuthorsNote}}';
+        const selection = { ...options, characterId: 'Aria.long' };
+        const context = createMacroContext(session, character, chat, selection);
+        expect(context.expand(text)).toBe('Chat note|Disabled character note|Account default');
+        expect((await runNativeText(session, character, chat, { ...selection, mode: 'macro', text, extensions: [] })).text).toBe('Chat note|Disabled character note|Account default');
+        const other = fixture(engine);
+        expect(other.context.expand(text)).toBe('||');
+        expect(context.expand(text)).toBe('Chat note|Disabled character note|Account default');
+        const groupContext = { group: { id: 'team', members: ['Aria.long.png'] }, characters: [{ ...character, avatar: 'Aria.long.png' }] };
+        expect(createMacroContext(session, character, chat, { ...selection, groupContext }).expand(text)).toBe('Chat note||Account default');
+        groupContext.characterIndex = 0;
+        expect(createMacroContext(session, character, chat, { ...selection, groupContext }).expand(text)).toBe('Chat note|Disabled character note|Account default');
+        delete chat[0].chat_metadata.note_prompt;
+        expect(createMacroContext(session, character, chat, selection).expand(text)).toBe('|Disabled character note|Account default');
+        expect(context.effects()).toMatchObject({ localDirty: false, globalDirty: false });
+    });
+    test.each([true, false])('engine=%s applies NovelAI model limits and response overrides in direct and worker expansions', async engine => {
+        const { session, character, chat } = fixture(engine);
+        Object.assign(session.settings, { main_api: 'novel', max_context: 16384, amount_gen: 200 });
+        const text = '{{maxContext}}:{{maxResponseTokens}}:{{maxPrompt}}';
+        for (const [model_novel, limit] of [['erato-v1', 8182], ['clio-v1', 8192], ['kayra-v1', 8192], ['other', 16384]]) {
+            session.settings.nai_settings = { model_novel };
+            expect(createMacroContext(session, character, chat).expand(text)).toBe([limit, 200, limit - 200].join(':'));
+            const result = await runNativeText(session, character, chat, { mode: 'macro', extensions: [], text, overrides: { maxTokens: 32 } });
+            expect(result.text).toBe([limit, 32, limit - 32].join(':'));
+        }
+        session.settings.nai_settings = { model_novel: 'kayra-v1' };
+        session.settings._novelTier = 1;
+        expect(createMacroContext(session, character, chat).frame.maxContext).toBe(4096);
+        expect(createMacroContext(session, character, chat).expand(text)).toBe('4096:200:3896');
+        expect((await runNativeText(session, character, chat, { mode: 'macro', extensions: [], text })).text).toBe('4096:200:3896');
+    });
     test.each([true, false])('engine=%s expands group macros with the selected speaker and muted members', engine => {
         const { session, character, chat, options } = fixture(engine);
         const groupContext = {
@@ -66,6 +105,11 @@ describe('source-derived native macro runtime', () => {
         expect(second.context.expand('{{getvar::n}}|{{getglobalvar::shared}}')).toBe('|old');
         expect(first.context.expand('{{getvar::n}}')).toBe('4');
     });
+    test.each([true, false])('engine=%s resolves source-compatible avatar path macros from the active frame', engine => {
+        const { context, session, options } = fixture(engine);
+        expect(context.expand('{{userAvatarPath}}|{{charAvatarPath}}')).toBe('./User Avatars/reader.png|/characters/Aria.png');
+        expect(createMacroContext(session, { name: 'Aria Rose' }, [], { ...options, characterId: '' }).expand('{{charAvatarPath}}')).toBe('/characters/Aria%20Rose');
+    });
     test('conditional bodies are lazy and shorthand values use upstream variable operations', async () => {
         const { context } = fixture();
         expect(context.expand('{{if false}}{{incvar::count}}{{else}}Skipped{{/if}}/{{getvar::count}}')).toBe('Skipped/2');
@@ -76,8 +120,10 @@ describe('source-derived native macro runtime', () => {
         const context = createMacroContext(session, character, chat, { ...options, extensions: [
             { id: 'local/Café', displayName: 'Other name', enabled: true },
             { id: 'global/Disabled', enabled: false },
+            { id: 'global/Café', enabled: false },
         ] });
         expect(context.expand('{{hasExtension::cafe}}/{{hasExtension::third-party/CAFÉ}}/{{hasExtension::Other name}}/{{hasExtension::Disabled}}')).toBe('true/true/false/false');
+        expect(context.expand('{{hasExtension::local/Café}}/{{hasExtension::afé}}')).toBe('false/false');
     });
     test('original is consumed once per evaluation and unknown macros remain inspectable', async () => {
         const { context } = fixture();
@@ -102,7 +148,7 @@ describe('source-derived native macro runtime', () => {
             const ctx = createMacroContext({settings:{},userName:'Reader'}, {name:'Aria'}, [], {nativeContext:{locale:'en',timeZone:'UTC',now:${Date.UTC(2026, 10, 20, 15, 4, 5)}}});
             console.log(ctx.expand('{{datetimeformat::YYYY-MM-DD HH:mm:ss}}'));
             console.log(process.env.TZ);
-        `], { cwd: path.resolve('..'), env: { ...process.env, TZ: 'America/New_York' }, encoding: 'utf8' });
+        `], { cwd: process.cwd(), env: { ...process.env, TZ: 'America/New_York' }, encoding: 'utf8' });
         expect(result.trim()).toBe('2026-11-20 15:04:05\nAmerica/New_York');
         expect(context.expand('{{pick::red::blue::green}}')).toBe(context.expand('{{pick::red::blue::green}}'));
         expect(['red', 'blue']).toContain(context.expand('{{random::red::blue}}'));
@@ -171,6 +217,23 @@ describe('source-derived native macro runtime', () => {
         expect(readSettings(session.directories).extension_settings.variables.global.shared).toBe('greeted');
         await expect(createMacroChat(session, character, 'Aria', 'New', '{{setglobalvar::shared::must-not-run}}')).rejects.toThrow('already exists');
         expect(readSettings(session.directories).extension_settings.variables.global.shared).toBe('greeted');
+    });
+    test.each([true, false])('stages all card swipes before publication and preserves eager field evaluation (engine=%s)', async engine => {
+        const { session, character } = fixture(engine);
+        session.directories.chats = path.join(session.directories.root, 'chats');
+        const count = '{{incvar::opens}} {{incglobalvar::opens}}';
+        character.first_mes = 'First ' + count;
+        character.alternate_greetings = ['Second ' + count];
+        const reject = () => { throw new Error('Changed card'); };
+        await expect(createMacroChat(session, character, 'Aria', 'Card', undefined, {}, [], reject)).rejects.toThrow('Changed card');
+        const target = path.join(session.directories.chats, 'Aria', 'Card.jsonl');
+        expect(fs.existsSync(target)).toBe(false);
+        expect(readSettings(session.directories).extension_settings.variables.global.opens).toBeUndefined();
+        await createMacroChat(session, character, 'Aria', 'Card');
+        const [header, row] = readChat(target);
+        expect(row.swipes).toEqual(engine ? ['First 1 1', 'Second 2 2'] : ['First 3 3', 'Second 6 6']);
+        expect(header.chat_metadata.variables.opens).toBe(engine ? 2 : 6);
+        expect(readSettings(session.directories).extension_settings.variables.global.opens).toBe(engine ? 2 : 6);
     });
     test('upstream eager character-field preparation evaluates the original greeting again in a dry-run frame', async () => {
         const { session, character, options } = fixture();

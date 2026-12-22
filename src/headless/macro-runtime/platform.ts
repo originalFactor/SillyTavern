@@ -4,6 +4,7 @@ import Handlebars from 'handlebars';
 import moment from 'moment';
 import seedrandom from 'seedrandom';
 import rawDroll from 'droll';
+import { findSourceExtension } from '../extension-lookup.js';
 
 export { crypto, chevrotain, Handlebars, moment, seedrandom };
 export const droll = {
@@ -57,6 +58,15 @@ export const getMaxPromptTokens = (...args: any[]) => hooks.script.getMaxPromptT
 export const getCurrentLocale = () => frame?.locale ?? 'en';
 export const getGeneratingModel = () => frame?.model ?? '';
 export const getCurrentChatId = () => frame?.chatId ?? '';
+/** Source-compatible synchronous avatar path helpers used by Tavern Helper macros. */
+export function getUserAvatarPath() {
+    return `./User Avatars/${frame?.userAvatar ?? ''}`;
+}
+export function getCharAvatarPath() {
+    const character = characters.at(Number.isInteger(this_chid) ? this_chid : 0);
+    const avatar = character?.avatar || character?.name || '';
+    return `/characters/${encodeURIComponent(avatar)}`;
+}
 export const getGroupNames = () => {
     const group = groups.find(item => item.id === selected_group);
     return group?.members?.map((member: any) => characters.find(character => character.avatar === member)?.name).filter(Boolean) ?? [];
@@ -78,11 +88,7 @@ export function validateVariableIndex(args: any) {
     }
 }
 export function findExtension(name: any) {
-    const normalize = (value: any) => String(value).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/^(local|global)\//, 'third-party/');
-    return frame?.extensions?.find((entry: any) => {
-        const id = normalize(entry.id);
-        return id === normalize(name) || id === normalize(`third-party/${name}`);
-    }) ?? null;
+    return frame?.extensions ? findSourceExtension(frame.extensions, String(name)) : null;
 }
 export const document = {
     querySelector(selector: any) {
@@ -125,11 +131,11 @@ export function activate(next: any) {
     power_user = next?.powerUser ?? { experimental_macro_engine: false, instruct: {}, context: {}, sysprompt: {} };
     main_api = next?.mainApi ?? 'openai';
     oai_settings = next?.oai ?? {};
-    max_context = next?.maxContext ?? 4096;
+    max_context = next?.mainApi === 'novel' ? next.rawMaxContext ?? next.maxContext ?? 4096 : next?.maxContext ?? 4096;
     amount_gen = next?.maxResponse ?? 300;
     nai_settings = next?.novel ?? {};
     characters = next?.characters ?? [];
-    this_chid = next?.characterIndex ?? 0;
+    this_chid = next?.characterIndex;
     selected_group = next?.selectedGroup ?? null;
     groups = next?.groups ?? [];
     name1 = next?.userName ?? 'User'; name2 = next?.characterName ?? 'Character';

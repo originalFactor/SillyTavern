@@ -63,6 +63,25 @@ describe('API v1 contracts', () => {
     test.each(['../secret', '/absolute', 'bad\\path', 'name/../../escape'])('rejects unsafe identifier %s', value => {
         expect(() => requireSafeId(value, 'characterId')).toThrow('not a valid identifier');
     });
+    test('accepts a source timestamp in a chat or branch name but not an arbitrary at sign', () => {
+        const id = 'Bea - 2026-01-02@03h04m05s006ms';
+        expect(requireSafeId(id, 'chatId')).toBe(id);
+        expect(requireSafeId(id + ' Branch #1', 'newChatId')).toBe(id + ' Branch #1');
+        expect(() => requireSafeId(id, 'characterId')).toThrow('not a valid identifier');
+        for (const invalid of ['Bea@example', 'Bea - 2026-01-02@invalid', id + '/nested', id + '..']) {
+            expect(() => requireSafeId(invalid, 'chatId')).toThrow('not a valid identifier');
+        }
+    });
+    test.each(['Checkpoint', 'Branch'])('accepts the literal %s marker only in chat identifiers and preserves byte and path limits', marker => {
+        const id = `Story - ${marker} #1 - ${marker} #2`;
+        for (const field of ['chatId', 'newChatId', 'groupChatId', 'selection.chatId']) {
+            expect(requireSafeId(id, field)).toBe(id);
+            for (const invalid of ['Story #1', `${marker} #1#2`, `${marker} #1/other`, `${marker} #1..other`, '界'.repeat(80) + ` ${marker} #1`]) {
+                expect(() => requireSafeId(invalid, field)).toThrow('not a valid identifier');
+            }
+        }
+        for (const field of ['characterId', 'groupId', 'presetName', 'selection.id']) expect(() => requireSafeId(id, field)).toThrow('not a valid identifier');
+    });
 
     test('error body has stable fields', async () => {
         expect(errorBody('request-1', new Error('hidden')).error).toEqual({

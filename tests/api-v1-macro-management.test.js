@@ -4,9 +4,10 @@ import path from 'node:path';
 import express from 'express';
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from '@jest/globals';
 import { router } from '../dist/src/endpoints/api-v1.js';
-import { clearGenerations, createGeneration } from '../dist/src/headless/generation-store.js';
+import { beginGeneration, cancel, clearGenerations, createGeneration, endGeneration, fail } from '../dist/src/headless/generation-store.js';
 import { createMacroContext } from '../dist/src/headless/macros.js';
 import { readChat, readSettings, writeChat, writeSettings } from '../dist/src/headless/session.js';
+import { saveLocalMacros } from '../dist/src/headless/macro-management.js';
 import { setConfigFilePath } from '../dist/src/util.js';
 import { serverDirectory } from '../dist/src/server-directory.js';
 
@@ -101,6 +102,37 @@ describe('native macro variable management', () => {
         expect(readChat(chat())[0].chat_metadata.variables.count).toBe(3);
         const globalBefore = (await request(global)).value;
         expect((await request(global, edit(globalBefore, { variables: { shared: 'later turns' } }))).status).toBe(200);
+    });
+    test('only the running canonical generation can publish its chat variables, not forged, cancelled or restored owners', async () => {
+        const before = (await request(local)).value;
+        const record = createGeneration({ handle: session.handle, characterId: 'Aria', chatId: 'Chat', clientRequestId: 'macro-callback', type: 'quiet', directories }).record;
+        const save = (owner = record, target = session, characterId = 'Aria', chatId = 'Chat') => saveLocalMacros(target, characterId, chatId, edit(before, { variables: { count: 4 } }), owner);
+        expect(() => save()).toThrow('no longer owns');
+        beginGeneration(record);
+        expect(() => save({ ...record })).toThrow('no longer owns');
+        expect(() => save(record, { ...session, handle: 'another' })).toThrow('no longer owns');
+        expect(() => save(record, session, 'Other')).toThrow('no longer owns');
+        expect(() => save(record, session, 'Aria', 'Other')).toThrow('no longer owns');
+        expect(save()).toMatchObject({ variables: { count: 4 } });
+        expect(readChat(chat())).toEqual([{ chat_metadata: { variables: { count: 4 }, other: 'keep' }, extraHeader: true }, { mes: 'Stored message', is_user: false, opaque: true }]);
+        cancel(record); endGeneration(record);
+        const after = fs.readFileSync(chat());
+        expect(() => save()).toThrow('no longer owns');
+        clearGenerations();
+        expect(() => save()).toThrow('no longer owns');
+        expect(fs.readFileSync(chat())).toEqual(after);
+    });
+    test('a trusted generation variable save never bypasses another active or unresolved admission', async () => {
+        const before = (await request(local)).value, content = fs.readFileSync(chat());
+        const record = createGeneration({ handle: session.handle, characterId: 'Aria', chatId: 'Chat', clientRequestId: 'macro-callback', type: 'quiet', directories }).record;
+        beginGeneration(record);
+        const other = createGeneration({ handle: session.handle, characterId: 'Aria', chatId: 'Chat', clientRequestId: 'other-reservation', type: 'quiet', directories, reservationOnly: true }).record;
+        const save = () => saveLocalMacros(session, 'Aria', 'Chat', edit(before, { variables: { count: 4 } }), record);
+        expect(() => save()).toThrow('active generation');
+        fail(other, 'unknown', 'Unresolved other admission');
+        expect(() => save()).toThrow('unresolved generation');
+        expect(fs.readFileSync(chat())).toEqual(content);
+        cancel(record); endGeneration(record);
     });
     test.each([
         { variables: [] }, { variables: null }, { variables: 'text' },

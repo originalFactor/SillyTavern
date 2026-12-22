@@ -29,6 +29,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { serverDirectory } from './server-directory.js';
+import { bootstrapModuleSupport } from './headless/module-bootstrap.js';
 import type { UserDirectoryList } from './users.js';
 
 /**
@@ -271,7 +272,7 @@ async function main() {
     });
 
     const actualPort = server.address().port;
-    const compatWebSocket = attachCompatWebSocket(server, token, actualPort);
+    const compatWebSocket = attachCompatWebSocket(server, token, actualPort, dirs);
     // The single, machine-readable handshake line. The companion reads this
     // from stdout and passes port + token to the main app over signature-AIDL.
     console.log(JSON.stringify({ type: 'companion_ready', port: actualPort, token }));
@@ -283,7 +284,7 @@ async function main() {
         shuttingDown = true;
         const timeout = setTimeout(() => process.exit(1), 10_000);
         timeout.unref();
-        Promise.resolve(pluginShutdown())
+        import('./headless/tavern-helper-runtime.js').then(module => module.stopAllTavernHelperRuntimes()).then(() => pluginShutdown())
             .catch(error => console.error('[companion] plugin shutdown failed:', error?.message ?? error))
             .finally(() => compatWebSocket.close().finally(() => server.close(() => {
                 clearTimeout(timeout);
@@ -294,7 +295,9 @@ async function main() {
     process.on('SIGINT', shutdown);
 }
 
-main().catch(error => {
-    console.error('[companion] failed to start:', error?.message ?? error);
-    process.exit(1);
-});
+if (bootstrapModuleSupport(import.meta.url)) {
+    main().catch(error => {
+        console.error('[companion] failed to start:', error?.message ?? error);
+        process.exit(1);
+    });
+}

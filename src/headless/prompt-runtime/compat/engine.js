@@ -1,5 +1,5 @@
 // Maintained manually from the upstream compatibility sources.
-import { tokenHandler, promptManager, oai_settings, power_user, selected_group, ToolManager, isImageInliningSupported, isVideoInliningSupported, isAudioInliningSupported, isReasoningSignatureSupported, extension_prompt_roles, extension_prompt_types, extension_prompts, substituteParams, substituteParamsExtended, isDataURL, fetch, getBase64Async, createThumbnail, getImageSizeFromDataURL, getVideoDurationFromDataURL, getAudioDurationFromDataURL, t, toastr, eventSource, event_types, diagnosticConsole as console } from '../platform.js';
+import { tokenHandler, promptManager, oai_settings, power_user, selected_group, ToolManager, isImageInliningSupported, isVideoInliningSupported, isAudioInliningSupported, isReasoningSignatureSupported, extension_prompt_roles, extension_prompt_types, extension_prompts, substituteParams, substituteParamsExtended, isDataURL, fetch, getBase64Async, sourceAVDataURL, createThumbnail, getImageSizeFromDataURL, getVideoDurationFromDataURL, getAudioDurationFromDataURL, t, toastr, eventSource, event_types, diagnosticConsole as console } from '../platform.js';
 import { Prompt, INJECTION_POSITION } from './manager.js';
 export const chat_completion_sources = {
     OPENAI: 'openai',
@@ -77,7 +77,7 @@ export const persona_description_positions = {
     NONE: 9,
 };
 export const MAX_INJECTION_DEPTH = 10000;
-const default_settings={inline_image_quality:['#openai_inline_image_quality', 'inline_image_quality', false, false]};
+const default_settings={inline_image_quality:'auto'};
 export const max_4k = 4095;
 export const default_new_chat_prompt = '[Start a new Chat]';
 export const default_new_group_chat_prompt = '[Start a new group chat. Group members: {{group}}]';
@@ -215,6 +215,11 @@ export class Message {
         this.tokens = 0;
     }
 
+    // A packed worker result already has its token cost. Do not count it again.
+    static fromPacked(role, content, identifier) {
+        return new Message(role, content, identifier);
+    }
+
     /**
      * Create a new Message instance.
      * @param {string} role
@@ -324,18 +329,7 @@ export class Message {
      */
     async addVideo(video) {
         this.content = this.ensureContentIsArray();
-        const isDataUrl = isDataURL(video);
-        if (!isDataUrl) {
-            try {
-                const response = await fetch(video, { method: 'GET', cache: 'force-cache' });
-                if (!response.ok) throw new Error('Failed to fetch video');
-                const blob = await response.blob();
-                video = await getBase64Async(blob);
-            } catch (error) {
-                console.error('Video adding skipped', error);
-                return;
-            }
-        }
+        video = await sourceAVDataURL(video, 'video');
 
         // Note: No compression for videos (unlike images)
         const quality = oai_settings.inline_image_quality || default_settings.inline_image_quality;
@@ -359,18 +353,7 @@ export class Message {
      */
     async addAudio(audio) {
         this.content = this.ensureContentIsArray();
-        const isDataUrl = isDataURL(audio);
-        if (!isDataUrl) {
-            try {
-                const response = await fetch(audio, { method: 'GET', cache: 'force-cache' });
-                if (!response.ok) throw new Error('Failed to fetch audio');
-                const blob = await response.blob();
-                audio = await getBase64Async(blob);
-            } catch (error) {
-                console.error('Audio adding skipped', error);
-                return;
-            }
-        }
+        audio = await sourceAVDataURL(audio, 'audio');
 
         this.content.push({ type: 'audio_url', audio_url: { 'url': audio } });
 

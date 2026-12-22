@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { ApiError, requireObject } from './contract.js';
@@ -9,7 +10,8 @@ import { readSettings, writeSettings, type HeadlessSession } from './session.js'
 import { withPackageMaintenance } from './generation-store.js';
 
 export type PackageKind = 'extension' | 'server-plugin';
-export interface ManagedPackage { kind: PackageKind; name: string; id: string; version?: string; repository?: string; commit?: string; manageable: boolean; diagnostic?: string }
+export interface ManagedPackage { kind: PackageKind; name: string; id: string; version?: string; repository?: string; commit?: string; branch?: string; manageable: boolean; diagnostic?: string }
+type PackageRequest = { user?: { profile?: { admin?: unknown }; directories?: unknown }; body?: unknown };
 const MARKER = '.st-managed-package.json';
 const MAX_BYTES = 64 * 1024 * 1024, MAX_FILES = 4096;
 let pluginRoot = path.join(serverDirectory, 'plugins');
@@ -36,6 +38,10 @@ function nameOf(value: unknown): string {
     return value;
 }
 function kindOf(value: unknown): PackageKind { if (value !== 'extension' && value !== 'server-plugin') fail('Invalid package kind.'); return value; }
+function branchOf(value: unknown): string {
+    if (typeof value !== 'string' || !value || value.length > 255 || value === '@' || value.startsWith('-') || value.includes('..') || value.includes('@{') || /[\x00-\x20\x7f~^:?*\[\\]/.test(value) || value.split('/').some(part => !part || part.startsWith('.') || part.endsWith('.') || part.endsWith('.lock'))) fail('Repository branch is not a safe Git branch name.');
+    return value;
+}
 export function validatePackageUrl(value: unknown): string {
     if (typeof value !== 'string' || value.length > 2048 || /[\s\\\x00-\x1f]/.test(value)) fail('A credential-free HTTPS repository URL is required.');
     let url: URL; try { url = new URL(value); } catch { return fail('Invalid repository URL.'); }
@@ -104,6 +110,7 @@ function inspect(session: HeadlessSession) {
                 const metadata = boundedJson(path.join(root, name, MARKER));
                 if (metadata.kind !== kind || metadata.name !== name || !/^[a-f0-9]{40,64}$/.test(metadata.commit)) throw new Error();
                 row.repository = validatePackageUrl(metadata.repository); row.commit = metadata.commit;
+                if (metadata.branch !== undefined) row.branch = branchOf(metadata.branch);
                 row.manageable = true;
                 try { const manifest = boundedJson(path.join(root, name, kind === 'extension' ? 'manifest.json' : 'package.json')); if (typeof manifest.version === 'string') row.version = manifest.version.slice(0, 128); } catch { /* Optional version. */ }
             } catch { row.diagnostic = 'Not a safely managed package; use operator filesystem tools for legacy or invalid entries.'; }
@@ -112,12 +119,47 @@ function inspect(session: HeadlessSession) {
     }
     return { enabled: packageManagementEnabled(), revision: crypto.createHash('sha256').update(JSON.stringify(hashes)).digest('hex'), packages, ...(diagnostics.length ? { diagnostics } : {}) };
 }
-function authorize(request: any, mutating: boolean) {
+function authorize(request: PackageRequest, mutating: boolean) {
     if (!process.env.SILLYTAVERN_COMPANION_MODE && request.user?.profile?.admin !== true) throw new ApiError(403, 'disabled', 'Package management requires an administrator.');
     if (mutating && !packageManagementEnabled()) throw new ApiError(403, 'disabled', 'Package management is disabled by the operator.');
 }
-export async function packageInventory(request: any, session: HeadlessSession) {
-    authorize(request, false); await serial; return inspect(session);
+export async function packageInventory(request: PackageRequest, session: HeadlessSession, assertActive?: () => void) {
+    assertActive?.(); authorize(request, false);
+    await serial;
+    assertActive?.(); authorize(request, false);
+    return inspect(session);
+}
+
+/** Verifies a managed package's recorded branch without reading or changing its installed files. */
+export async function packageFreshness(request: PackageRequest, session: HeadlessSession, packageInfo: ManagedPackage, expectedRevision: string, assertActive?: () => void): Promise<boolean | null> {
+    const assertLive = () => { assertActive?.(); authorize(request, false); };
+    assertLive();
+    await serial;
+    assertLive();
+    if (!packageInfo.repository || !packageInfo.branch || !packageInfo.commit) return null;
+    const current = inspect(session);
+    if (current.revision !== expectedRevision) throw new ApiError(409, 'conflict', 'Package inventory changed. Reload explicitly before inspecting freshness.');
+    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'st-package-status-'));
+    try {
+        const reference = `refs/heads/${branchOf(packageInfo.branch)}`;
+        let remote: string;
+        try {
+            remote = (await git(['ls-remote', '--heads', '--', validatePackageUrl(packageInfo.repository), reference], workspace, Date.now() + 20_000)).toString().trim();
+        } catch {
+            // A failed network/Git probe is an unknown freshness result, but it
+            // must not hide an owner or authorization revocation that happened
+            // while the probe was pending.
+            assertLive();
+            return null;
+        }
+        assertLive();
+        if (inspect(session).revision !== expectedRevision) throw new ApiError(409, 'conflict', 'Package files changed during freshness inspection. Reload explicitly.');
+        const match = /^([a-f0-9]{40,64})\t(.+)$/.exec(remote);
+        if (!match || match[2] !== reference) return null;
+        return match[1] === packageInfo.commit;
+    } finally {
+        try { fs.rmSync(workspace, { recursive: true, force: true }); } catch { /* Preserve the read result; a temporary inspection directory is harmless. */ }
+    }
 }
 function diskUsage(directory: string): number {
     let bytes = 0, files = 0;
@@ -141,15 +183,22 @@ function git(args: string[], workspace: string, deadline: number): Promise<Buffe
         child.on('close', code => { clearTimeout(timeout); clearInterval(monitor); if (code !== 0 || failed) reject(new Error('Git failed or exceeded its time, output or disk limit. No automatic retry.')); else resolve(Buffer.concat(chunks)); });
     });
 }
-async function prepare(repository: string, kind: PackageKind, name: string, workspace: string, mutationDeadline: number) {
+async function prepare(repository: string, kind: PackageKind, name: string, workspace: string, mutationDeadline: number, assertActive: () => void, branch?: string) {
     const deadline = Math.min(Date.now() + 20_000, mutationDeadline);
     const emptyTemplate = path.join(workspace, 'empty-template'); fs.mkdirSync(emptyTemplate);
-    await git(['clone', '--bare', '--depth=1', '--no-recurse-submodules', '--template', emptyTemplate, '--', repository, 'repo'], workspace, deadline);
+    await git(['clone', '--bare', '--depth=1', '--no-recurse-submodules', '--template', emptyTemplate, ...(branch ? ['--branch', branchOf(branch)] : []), '--', repository, 'repo'], workspace, deadline);
+    assertActive();
     fs.rmSync(emptyTemplate, { recursive: true, force: true });
     diskUsage(workspace);
     const commit = (await git(['--git-dir=repo', 'rev-parse', 'HEAD'], workspace, deadline)).toString().trim();
+    assertActive();
     if (!/^[a-f0-9]{40,64}$/.test(commit)) throw new Error('Invalid repository commit.');
+    const reference = (await git(['--git-dir=repo', 'symbolic-ref', 'HEAD'], workspace, deadline)).toString().trim();
+    assertActive();
+    if (!reference.startsWith('refs/heads/')) throw new Error('Repository HEAD does not identify a branch.');
+    const currentBranch = branchOf(reference.slice('refs/heads/'.length));
     const entries = (await git(['--git-dir=repo', 'ls-tree', '-rz', '--full-tree', 'HEAD'], workspace, deadline)).toString('utf8').split('\0').filter(Boolean);
+    assertActive();
     if (entries.length > MAX_FILES) throw new Error('Repository has too many files.');
     const output = path.join(workspace, 'output'); fs.mkdirSync(output); let total = 0;
     for (const entry of entries) {
@@ -158,6 +207,7 @@ async function prepare(repository: string, kind: PackageKind, name: string, work
         const relative = match[3], parts = relative.split('/');
         if (parts.some(part => !part || part === '.' || part === '..' || part.toLowerCase() === '.git' || part.toLowerCase() === MARKER || /[\\\x00-\x1f]/.test(part)) || path.isAbsolute(relative)) throw new Error('Unsafe repository path.');
         const blob = await git(['--git-dir=repo', 'cat-file', 'blob', match[2]], workspace, deadline);
+        assertActive();
         if ((total += blob.length) > MAX_BYTES) throw new Error('Repository exceeds the unpacked size limit.');
         const destination = path.join(output, relative); fs.mkdirSync(path.dirname(destination), { recursive: true }); fs.writeFileSync(destination, blob, { flag: 'wx', mode: 0o600 });
         diskUsage(workspace);
@@ -171,22 +221,29 @@ async function prepare(repository: string, kind: PackageKind, name: string, work
         if (!entryStat?.isFile() || entryStat.isSymbolicLink()) throw new Error('Manifest entry is missing or not a regular file.');
     }
     if (!safePackageTree(output)) throw new Error('Package contains unsafe filesystem entries.');
-    fs.writeFileSync(path.join(output, MARKER), JSON.stringify({ kind, name, repository, commit }), { flag: 'wx', mode: 0o600 });
-    return output;
+    assertActive();
+    fs.writeFileSync(path.join(output, MARKER), JSON.stringify({ kind, name, repository, commit, branch: currentBranch }), { flag: 'wx', mode: 0o600 });
+    return { output, commit };
 }
-function disableExtension(session: HeadlessSession, name: string) {
+function disableExtension(session: HeadlessSession, name: string, assertActive: () => void) {
     const settings = readSettings(session.directories), ext = settings.extension_settings;
     if (ext.disabledExtensions != null && !Array.isArray(ext.disabledExtensions)) throw new Error('Invalid disabled extension list.');
     ext.disabledExtensions = [...new Set([...(ext.disabledExtensions ?? []), `third-party/${name}`])];
+    assertActive();
     writeSettings(session.directories, settings);
 }
-export async function mutatePackages(request: any, session: HeadlessSession, install: boolean) {
-    authorize(request, true);
+export async function mutatePackages(request: PackageRequest, session: HeadlessSession, install: boolean, assertActive?: () => void) {
+    let lifecycleFailed = false;
+    const assertLive = () => {
+        try { assertActive?.(); authorize(request, true); }
+        catch (error) { lifecycleFailed = true; throw error; }
+    };
+    assertLive();
     const body = requireObject(request.body, 'body');
     if (body.confirmTrust !== true) fail('Explicit confirmTrust:true is required. Trusted package code may execute after restart and separate activation.');
     if (typeof body.expectedRevision !== 'string' || !body.expectedRevision) fail('expectedRevision is required.');
     const action = install ? 'install' : body.action;
-    if (action !== 'install' && action !== 'upgrade' && action !== 'remove') fail('Invalid package action.');
+    if (!install && action !== 'upgrade' && action !== 'reinstall' && action !== 'remove') fail('Invalid package action.');
     const items = install ? [{ kind: body.kind, name: body.name }] : body.packages;
     if (!Array.isArray(items) || items.length === 0 || items.length > 32) fail('Select 1–32 packages.');
     const selected = items.map(item => { requireObject(item, 'package'); return { kind: kindOf(item.kind), name: nameOf(item.name) }; });
@@ -196,46 +253,64 @@ export async function mutatePackages(request: any, session: HeadlessSession, ins
     mutationPending = true;
     const mutationDeadline = Date.now() + 90_000;
     const run = serial.catch(() => {}).then(() => withPackageMaintenance(async () => {
+        assertLive();
         let current = inspect(session);
         if (body.expectedRevision !== current.revision) throw new ApiError(409, 'conflict', 'Package inventory changed. Reload explicitly; do not retry automatically.');
         if (selected.some(item => changed.has(path.resolve(path.join(roots(session)[item.kind], item.name))))) throw new ApiError(409, 'conflict', 'This package changed during the current process. Restart and inspect before another operation.');
         const results: { kind: PackageKind; name: string; ok: boolean; message: string }[] = [];
         let restartRequired = false;
         for (const item of selected) {
+            assertLive();
             if (Date.now() >= mutationDeadline) { results.push({ ...item, ok: false, message: 'Not attempted: the 90-second batch deadline was reached. No automatic retry.' }); continue; }
             let workspace: string | undefined;
-            let fileMutation = false;
             try {
                 const root = roots(session)[item.kind], target = path.join(root, item.name);
                 const existing = current.packages.find(row => row.kind === item.kind && row.name === item.name);
                 if (action === 'install' ? fs.existsSync(target) : !existing?.manageable) throw new Error(action === 'install' ? 'Package already exists.' : 'Package is not safely manageable.');
                 if (action === 'remove') {
                     safePath(target);
-                    if (item.kind === 'extension') disableExtension(session, item.name);
+                    if (item.kind === 'extension') disableExtension(session, item.name, assertLive);
                     workspace = fs.mkdtempSync(path.join(root, '.st-package-')); staging.add(workspace);
-                    changed.add(target); fs.renameSync(target, path.join(workspace, 'removed')); fileMutation = true; restartRequired = true;
+                    assertLive();
+                    changed.add(target); fs.renameSync(target, path.join(workspace, 'removed')); restartRequired = true;
                 } else {
+                    if (action === 'upgrade' && !existing?.branch) throw new Error('The installed branch is unknown. Inspect the package and explicitly reinstall to select the remote default branch.');
                     // Sibling staging avoids cross-device publication. Hidden staging is never loaded.
                     fs.mkdirSync(root, { recursive: true }); safePath(root);
                     workspace = fs.mkdtempSync(path.join(root, '.st-package-'));
                     staging.add(workspace);
-                    const output = await prepare(repository ?? existing!.repository!, item.kind, item.name, workspace, mutationDeadline);
+                    if (action === 'reinstall' && existing!.branch) {
+                        const reference = `refs/heads/${branchOf(existing!.branch)}`;
+                        const remote = (await git(['ls-remote', '--heads', '--', existing!.repository!, reference], workspace, Math.min(Date.now() + 20_000, mutationDeadline))).toString().trim();
+                        assertLive();
+                        if (inspect(session).revision !== current.revision) throw new ApiError(409, 'conflict', 'Package files changed during preparation. Reload explicitly.');
+                        const match = /^([a-f0-9]{40,64})\t(.+)$/.exec(remote);
+                        if (!match || match[2] !== reference) throw new Error('The installed branch is unavailable at the remote. Inspect the repository before explicitly retrying.');
+                        if (match[1] === existing!.commit) {
+                            results.push({ ...item, ok: true, message: 'The installed branch is already up to date. No package files or settings changed.' });
+                            continue;
+                        }
+                    }
+                    const prepared = await prepare(repository ?? existing!.repository!, item.kind, item.name, workspace, mutationDeadline, assertLive, action === 'upgrade' ? existing!.branch : undefined);
+                    assertLive();
                     if (inspect(session).revision !== current.revision) throw new ApiError(409, 'conflict', 'Package files changed during preparation. Reload explicitly.');
-                    if (item.kind === 'extension') disableExtension(session, item.name);
+                    if (item.kind === 'extension') disableExtension(session, item.name, assertLive);
+                    assertLive();
                     changed.add(target);
-                    if (action === 'upgrade') { safePath(target); fs.renameSync(target, path.join(workspace, 'previous')); fileMutation = true; }
-                    try { fs.renameSync(output, target); } catch (error) {
-                        if (action === 'upgrade') {
+                    if (action !== 'install') { safePath(target); fs.renameSync(target, path.join(workspace, 'previous')); }
+                    try { assertLive(); fs.renameSync(prepared.output, target); } catch (error) {
+                        if (action !== 'install') {
                             try { fs.renameSync(path.join(workspace, 'previous'), target); }
                             catch { staging.delete(workspace); workspace = undefined; restartRequired = true; throw new Error('Publication and rollback failed. Hidden staging was retained for operator inspection; restart required.'); }
                         }
                         throw error;
                     }
-                    fileMutation = true;
                     restartRequired = true;
                 }
                 results.push({ ...item, ok: true, message: 'Package files changed. Restart required; dependencies were not installed and no code was executed.' });
             } catch (error) {
+                if (lifecycleFailed) throw error;
+                assertLive();
                 results.push({ ...item, ok: false, message: error instanceof ApiError ? error.message : error instanceof Error && !('code' in error) ? error.message : 'Package filesystem operation failed. Inspect inventory before any explicit retry.' });
             } finally {
                 if (workspace) {
@@ -257,7 +332,10 @@ export async function mutatePackages(request: any, session: HeadlessSession, ins
                 break;
             }
         }
-        return { results, restartRequired };
+        assertLive();
+        let revision: string | null = null;
+        try { revision = inspect(session).revision; } catch { /* Do not publish an obsolete revision if final inventory is unavailable. */ }
+        return { results, restartRequired, revision };
     }));
     serial = run.catch(() => {}).finally(() => { mutationPending = false; }); return run;
 }

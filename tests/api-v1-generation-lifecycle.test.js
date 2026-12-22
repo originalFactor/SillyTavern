@@ -7,12 +7,13 @@ import { cancel, clearGenerations, createGeneration, setFinalText, snapshot, sub
 import { runGeneration } from '../dist/src/headless/runtime.js';
 import { runGroupGeneration } from '../dist/src/headless/group-runtime.js';
 import { readChat, readSettings, writeChat, writeSettings } from '../dist/src/headless/session.js';
+import { prepareProviderSession } from '../dist/src/headless/provider.js';
 import { USER_DIRECTORY_TEMPLATE } from '../dist/src/constants.js';
 import { write as writePng } from '../dist/src/character-card-parser.js';
 import { setConfigFilePath } from '../dist/src/util.js';
 import { serverDirectory } from '../dist/src/server-directory.js';
 
-let root, directories, server, session, record, work, calls, providerText;
+let root, directories, server, session, record, work, calls, providerText, providerBody;
 const initial = [{ chat_metadata: {} }, { name: 'Aria', is_user: false, mes: 'Greeting' }];
 const originalEnv = { ...process.env };
 beforeAll(() => setConfigFilePath(path.join(serverDirectory, 'default/config.yaml')));
@@ -23,14 +24,19 @@ beforeEach(async () => {
     fs.writeFileSync(path.join(directories.characters, 'Aria.png'), writePng(fs.readFileSync(path.join(serverDirectory, 'default/content/default_Seraphina.png')), JSON.stringify({ name: 'Aria', description: 'Guide' })));
     fs.mkdirSync(path.join(directories.chats, 'Aria'), { recursive: true });
     writeChat(path.join(directories.chats, 'Aria', 'Chat.jsonl'), initial);
-    writeSettings(directories, { extension_settings: { untouched: { keep: true } } });
     process.env.SILLYTAVERN_API_V1_HEADLESSPLUGINS = 'true';
     calls = 0;
     providerText = 'Reply';
+    providerBody = null;
     const app = express();
-    app.post('/v1/chat/completions', (_req, res) => { calls++; res.type('text/event-stream').end('data: ' + JSON.stringify({ choices: [{ delta: { content: providerText } }] }) + '\n\ndata: [DONE]\n\n'); });
+    app.use(express.json());
+    app.post('/v1/chat/completions', (req, res) => { calls++; providerBody = req.body; res.type('text/event-stream').end('data: ' + JSON.stringify({ choices: [{ delta: { content: providerText } }] }) + '\n\ndata: [DONE]\n\n'); });
     server = await new Promise(resolve => { const value = app.listen(0, '127.0.0.1', () => resolve(value)); });
-    session = { handle: 'lifecycle-user', directories, userName: 'Reader', extensionSettings: {}, settings: { main_api: 'openai', oai_settings: { chat_completion_source: 'custom', custom_model: 'test', custom_url: `http://127.0.0.1:${server.address().port}/v1`, prompts: [{ identifier: 'main', content: 'Reply' }] }, power_user: { context: { story_string: '{{description}}' } } } };
+    const customUrl = `http://127.0.0.1:${server.address().port}/v1`;
+    writeSettings(directories, { username: 'Reader', main_api: 'openai', oai_settings: { chat_completion_source: 'custom', custom_model: 'test', custom_url: customUrl, prompts: [{ identifier: 'main', content: 'Reply' }] }, power_user: { context: { story_string: '{{description}}' } }, extension_settings: { untouched: { keep: true } } });
+    const { SECRET_KEYS, writeSecret } = await import('../dist/src/endpoints/secrets.js');
+    writeSecret(directories, SECRET_KEYS.CUSTOM, 'lifecycle-test-secret');
+    session = await prepareProviderSession({ user: { directories, profile: { handle: 'lifecycle-user' } }, headers: {} });
     record = createGeneration({ handle: session.handle, clientRequestId: 'race', characterId: 'Aria', chatId: 'Chat', type: 'normal', directories }).record;
 });
 afterEach(async () => {
@@ -71,6 +77,15 @@ async function entered(signal) {
     }
     throw new Error('Fixture hook was not entered.');
 }
+
+test('a first character turn without an injection file dispatches once and commits only its own reply', async () => {
+    const file = path.join(directories.chats, 'Aria', 'Chat.jsonl');
+    fs.unlinkSync(file);
+    start(); await work;
+    expect(record.status).toBe('done');
+    expect(calls).toBe(1);
+    expect(readChat(file).slice(-2)).toMatchObject([{ is_user: true, mes: 'Question' }, { is_user: false, mes: 'Reply' }]);
+});
 
 describe('cancellation admission through asynchronous hooks', () => {
     test('manual group transcript write failure leaves an unknown outcome', async () => {
@@ -145,15 +160,17 @@ describe('cancellation admission through asynchronous hooks', () => {
         expect(record.status).toBe('cancelled'); expect(record.drained).toBe(true); expect(calls).toBe(0);
         expect(readChat(path.join(directories.chats, 'Aria', 'Chat.jsonl'))).toEqual(initial);
     });
-    test('post-preparation hook growth is rejected before dispatch and cannot publish queued plugin settings', async () => {
+    test('post-preparation hook growth remains in the outgoing prompt and settings persist after completion', async () => {
         session.settings.oai_settings.openai_max_context = 512; session.settings.oai_settings.openai_max_tokens = 64;
         const dir = path.join(directories.extensions, 'budget-growth'); fs.mkdirSync(dir, { recursive: true });
         fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify({ runtime: 'headless', entry: 'index.mjs', hooks: { beforePrompt: 'beforePrompt' } }));
         fs.writeFileSync(path.join(dir, 'index.mjs'), 'export async function beforePrompt(context) { context.messages.push({role:"system",content:"token ".repeat(2000)}); context.writeExtensionFieldBulk("budget-growth",{mustNotPersist:true}); }');
         start(); await work;
-        expect(record.status).toBe('error'); expect(record.error.code).toBe('validation'); expect(record.error.message).toContain('final outgoing prompt exceeds'); expect(calls).toBe(0);
-        expect(readChat(path.join(directories.chats, 'Aria', 'Chat.jsonl'))).toEqual(initial);
-        expect(readSettings(directories).extension_settings['budget-growth']).toBeUndefined();
+        expect(record.status).toBe('done'); expect(calls).toBe(1);
+        expect(JSON.stringify(providerBody.messages)).toContain('token '.repeat(2000));
+        const saved = readChat(path.join(directories.chats, 'Aria', 'Chat.jsonl'));
+        expect(saved.at(-2).mes).toBe('Question'); expect(saved.at(-1).mes).toBe('Reply');
+        expect(readSettings(directories).extension_settings['budget-growth']).toEqual({ mustNotPersist: true });
     });
     test.each([
         ['afterGeneration', null],

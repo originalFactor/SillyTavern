@@ -14,6 +14,7 @@ let dataRoot;
 let child;
 let baseUrl;
 let token;
+let handshakeCount = 0;
 
 /**
  * Waits for the single companion_ready handshake line on stdout.
@@ -32,6 +33,7 @@ function waitForReady() {
                 try {
                     const message = JSON.parse(line);
                     if (message.type === 'companion_ready') {
+                        handshakeCount++;
                         clearTimeout(timer);
                         resolve(message);
                     }
@@ -45,11 +47,12 @@ function waitForReady() {
     });
 }
 
-beforeAll(async () => {
-    dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'st-companion-test-'));
-    token = 'a'.repeat(64);
+async function startCompanion() {
+    handshakeCount = 0;
     child = spawn(process.execPath, [COMPANION_SCRIPT, '--dataRoot', dataRoot, '--port', '0', '--token', token], {
         cwd: serverDirectory,
+        // The test runner enables VM modules; the actual launcher must not need it.
+        env: { ...process.env, NODE_OPTIONS: '' },
         stdio: ['ignore', 'pipe', 'pipe'],
     });
     child.stderr.on('data', () => { /* keep the pipe drained */ });
@@ -58,17 +61,29 @@ beforeAll(async () => {
         throw new Error('Companion handshake was invalid.');
     }
     baseUrl = `http://127.0.0.1:${ready.port}`;
+}
+
+async function stopCompanion() {
+    if (!child || child.exitCode !== null || child.signalCode !== null) return;
+    const exited = new Promise(resolve => child.once('exit', (code, signal) => resolve({ code, signal })));
+    const timeout = setTimeout(() => child.kill('SIGKILL'), 3000);
+    timeout.unref();
+    child.kill('SIGTERM');
+    try {
+        return await exited;
+    } finally {
+        clearTimeout(timeout);
+    }
+}
+
+beforeAll(async () => {
+    dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'st-companion-test-'));
+    token = 'a'.repeat(64);
+    await startCompanion();
 });
 
 afterAll(async () => {
-    if (child && !child.killed) {
-        const exited = new Promise(resolve => child.once('exit', resolve));
-        child.kill('SIGTERM');
-        await Promise.race([
-            exited,
-            new Promise(resolve => { const t = setTimeout(resolve, 3000); t.unref?.(); }),
-        ]);
-    }
+    await stopCompanion();
     child?.stdout?.destroy();
     child?.stderr?.destroy();
     fs.rmSync(dataRoot, { recursive: true, force: true });
@@ -196,6 +211,47 @@ describe('headless companion entry', () => {
         expect(response.body.output.html).toContain('<button>Native host</button>');
     });
 
+    test('plain node executes native ESM scripts through the authenticated API', async () => {
+        const current = await request('/api/v1/tavern-helper?scope=global');
+        expect(current.status).toBe(200);
+        const saved = await request('/api/v1/tavern-helper', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                scope: 'global', expectedRevision: current.body.revision,
+                data: { script: { enabled: { global: true }, scripts: [{
+                    type: 'script', id: 'companion-esm', name: 'Native ESM', enabled: true,
+                    content: [
+                        '```js',
+                        'import { offset } from "data:text/javascript,export%20const%20offset%20%3D%202%3B";',
+                        'export const answer = await Promise.resolve(40 + offset);',
+                        'console.info("native-esm:" + answer + ":" + (typeof import.meta.url));',
+                        '```',
+                    ].join('\n'),
+                    info: '', data: {}, button: { enabled: true, buttons: [] },
+                }] } },
+            }),
+        });
+        expect(saved.status).toBe(200);
+        const mode = await request('/api/v1/tavern-helper/runtime');
+        const started = await request('/api/v1/tavern-helper/runtime/mode', {
+            method: 'PUT', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ mode: 'native', expectedRevision: mode.body.revision }),
+        });
+        expect(started.status).toBe(200);
+        expect(started.body.active).toBe(true);
+        const logsPath = '/api/v1/tavern-helper/runtime/scripts/' + encodeURIComponent('global:global:companion-esm') + '/logs';
+        let logs;
+        for (let attempt = 0; attempt < 100; attempt++) {
+            logs = await request(logsPath);
+            if (logs.body.logs?.some(entry => entry.message === 'native-esm:42:string')) break;
+            await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        expect(logs.status).toBe(200);
+        expect(logs.body.logs).toEqual(expect.arrayContaining([expect.objectContaining({ message: 'native-esm:42:string' })]));
+        expect(handshakeCount).toBe(1);
+    });
+
     test('settings patch works over the companion transport', async () => {
         const created = await request('/api/v1/settings', {
             method: 'PATCH',
@@ -209,5 +265,15 @@ describe('headless companion entry', () => {
 
     test('bound to loopback only', () => {
         expect(baseUrl).toContain('127.0.0.1');
+    });
+
+    (process.platform === 'win32' ? test.skip : test)('forwards termination gracefully and permits a new generation owner', async () => {
+        expect(await stopCompanion()).toEqual({ code: 0, signal: null });
+        child.stdout.destroy();
+        child.stderr.destroy();
+        await startCompanion();
+        expect((await request('/api/v1/companion/health')).status).toBe(200);
+        expect(handshakeCount).toBe(1);
+        expect(await stopCompanion()).toEqual({ code: 0, signal: null });
     });
 });

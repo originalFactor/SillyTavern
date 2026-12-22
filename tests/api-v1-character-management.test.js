@@ -83,7 +83,7 @@ describe('native character management', () => {
 
     test('avatar replacement preserves the card and rejects stale or invalid writes', async () => {
         const created = await create('avatar-edit');
-        const image = fs.readFileSync(path.join(serverDirectory, 'compat-source/upstream', 'img', 'user-default.png')).toString('base64');
+        const image = fs.readFileSync(path.join(serverDirectory, 'default/content/companion-user.png')).toString('base64');
         const endpoint = '/characters/avatar-edit/avatar';
         const updated = await request(endpoint, 'PUT', { expectedRevision: created.revision, dataBase64: image });
         expect(updated.status).toBe(200);
@@ -128,7 +128,7 @@ describe('native character management', () => {
         const { record } = createGeneration({ handle: 'management-user', clientRequestId: 'active-card', characterId: 'active', chatId: 'new', type: 'normal', directories });
         try {
             expect((await request('/characters/active', 'PUT', { expectedRevision: c.revision, card })).status).toBe(409);
-            const image = fs.readFileSync(path.join(serverDirectory, 'compat-source/upstream', 'img', 'user-default.png')).toString('base64');
+            const image = fs.readFileSync(path.join(serverDirectory, 'default/content/companion-user.png')).toString('base64');
             expect((await request('/characters/active/avatar', 'PUT', { expectedRevision: c.revision, dataBase64: image })).status).toBe(409);
             expect((await request(`/characters/active?deleteChats=true&expectedRevision=${c.revision}`, 'DELETE')).status).toBe(409);
         } finally { cancel(record, 'requested'); }
@@ -153,6 +153,28 @@ describe('native personas', () => {
         expect(readSettings(directories).power_user.persona_description).toBe('Changed persona.');
     });
 
+    test('first preview has no stored injections and never hides corrupt existing transcripts', async () => {
+        await create('first-preview');
+        const file = path.join(directories.chats, 'first-preview', 'Preview.jsonl');
+        const preview = () => request('/generations/preview', 'POST', { characterId: 'first-preview', chatId: 'Preview', input: 'First message' });
+        const result = await preview();
+        expect(result.status).toBe(200);
+        expect(result.body.messages).toContainEqual(expect.objectContaining({ role: 'user', content: 'First message' }));
+        expect(fs.existsSync(file)).toBe(false);
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        for (const bytes of ['{', JSON.stringify({ chat_metadata: { script_injects: [] } })]) {
+            fs.writeFileSync(file, bytes);
+            expect((await preview()).status).toBe(422);
+            expect(fs.readFileSync(file, 'utf8')).toBe(bytes);
+        }
+        const saved = JSON.stringify({ chat_metadata: { script_injects: { saved: { value: 'Saved injection marker', position: 1 } } } });
+        fs.writeFileSync(file, saved);
+        const existing = await preview();
+        expect(existing.status).toBe(200);
+        expect(JSON.stringify(existing.body.messages)).toContain('Saved injection marker');
+        expect(fs.readFileSync(file, 'utf8')).toBe(saved);
+    });
+
     test('persona selection affects prompt macros; depth and hidden placements are honored', async () => {
         let catalog = (await request('/personas')).body;
         let saved = await request('/personas/learner.png', 'PUT', { expectedRevision: catalog.revision, name: '学习者', description: 'Depth persona marker', position: 4, depth: 0, role: 1, select: true });
@@ -162,6 +184,8 @@ describe('native personas', () => {
         expect(preview.body.messages.at(-1)).toEqual({ role: 'user', content: 'Depth persona marker' });
         saved = await request('/personas/learner.png', 'PUT', { expectedRevision: saved.body.revision, name: '学习者', description: 'Hidden persona marker', position: 9, select: true });
         const hidden = await request('/generations/preview', 'POST', { characterId: 'v2', chatId: 'Persona Preview', input: 'Hello' });
+        expect(hidden.status).toBe(200);
+        expect(fs.existsSync(path.join(directories.chats, 'v2', 'Persona Preview.jsonl'))).toBe(false);
         expect(JSON.stringify(hidden.body.messages)).not.toContain('Hidden persona marker');
         catalog = saved.body;
         expect((await request(`/personas/learner.png?expectedRevision=${catalog.revision}`, 'DELETE')).status).toBe(200);

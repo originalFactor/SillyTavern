@@ -9,6 +9,7 @@ import { serverDirectory } from '../server-directory.js';
 import { acquireGenerationOwner } from './generation-owner.js';
 import { syncDirectory } from './generation-journal.js';
 import { ApiError, mergePatch, requireSafeId } from './contract.js';
+import { read as readCharacterCard } from '../character-card-parser.js';
 
 const DEFAULT_SETTINGS_PATH = path.join(serverDirectory, 'default', 'content', 'settings.json');
 
@@ -61,13 +62,25 @@ export function readSettings(directories: import('../users.js').UserDirectoryLis
     } else {
         settings.oai_settings = { ...(defaults.oai_settings ?? {}), ...settings.oai_settings };
     }
+    // BEFORE listeners can remove live settings even when a packaged default
+    // exists. Retain that explicit absence across reloads and unrelated saves.
+    const deletedOai = settings.headless_oai_settings_deleted;
+    if (deletedOai !== undefined) {
+        if (!Array.isArray(deletedOai) || deletedOai.length > 256 || deletedOai.some(key => typeof key !== 'string' || !key.length || key.length > 128)) {
+            throw new ApiError(422, 'storage', 'Deleted OpenAI settings metadata is invalid.');
+        }
+        for (const key of deletedOai) if (!Object.hasOwn((stored as Record<string, any>).oai_settings ?? {}, key)) delete settings.oai_settings[key];
+    }
     if (!settings.power_user || typeof settings.power_user !== 'object') {
         settings.power_user = { ...(defaults.power_user ?? {}) };
     } else {
+        const context = settings.power_user.context;
+        if (typeof context?.name === 'string' && !Object.hasOwn(context, 'preset')) {
+            settings.power_user.context = { ...context, preset: context.name };
+        }
         settings.power_user = {
             ...(defaults.power_user ?? {}),
             ...settings.power_user,
-            context: { ...(defaults.power_user?.context ?? {}), ...(settings.power_user.context ?? {}) },
             sysprompt: { ...(defaults.power_user?.sysprompt ?? {}), ...(settings.power_user.sysprompt ?? {}) },
         };
     }
@@ -85,6 +98,10 @@ export function readSettings(directories: import('../users.js').UserDirectoryLis
 export function writeSettings(directories: import('../users.js').UserDirectoryList, settings: Record<string, any>) {
     if (globalThis.DATA_ROOT) acquireGenerationOwner(globalThis.DATA_ROOT);
     const settingsPath = path.join(directories.root, SETTINGS_FILE);
+    if (Array.isArray(settings.headless_oai_settings_deleted)) {
+        const deleted = settings.headless_oai_settings_deleted.filter((key: string) => !Object.hasOwn(settings.oai_settings ?? {}, key));
+        settings = { ...settings, headless_oai_settings_deleted: deleted.length ? deleted : undefined };
+    }
     writeFileAtomicSync(settingsPath, JSON.stringify(settings, null, 4), 'utf8');
 }
 
@@ -131,13 +148,17 @@ export function createSession(request: import('express').Request) {
  * @returns {Promise<{id: string, avatar: string, name: string, data: Record<string, any>, raw: Record<string, any>, revision: string}>} Character
  */
 export async function readCharacter(session: any, characterId: string) {
+    return readCharacterSync(session, characterId);
+}
+
+/** The same bounded card snapshot without an asynchronous boundary. */
+export function readCharacterSync(session: any, characterId: string) {
     const id = requireSafeId(characterId, 'characterId');
     const avatar = `${id}.png`;
     const filePath = path.join(session.directories.characters, avatar);
     if (!isPathUnderParent(session.directories.characters, filePath)) {
         throw new ApiError(400, 'validation', 'Character path is invalid.');
     }
-    const { read } = await import('../character-card-parser.js');
     if (!fs.existsSync(filePath)) throw new ApiError(404, 'not_found', 'Character not found.');
     if (fs.lstatSync(filePath).isSymbolicLink() || !fs.statSync(filePath).isFile()) {
         throw new ApiError(400, 'validation', 'Character path is not a regular file.');
@@ -145,7 +166,7 @@ export async function readCharacter(session: any, characterId: string) {
     if (fs.statSync(filePath).size > 4 * 1024 * 1024) throw new ApiError(413, 'validation', 'Character image exceeds 4 MiB.');
     const bytes = fs.readFileSync(filePath);
     let rawText;
-    try { rawText = read(bytes); } catch { throw new ApiError(422, 'validation', 'Character image does not contain a valid card.'); }
+    try { rawText = readCharacterCard(bytes); } catch { throw new ApiError(422, 'validation', 'Character image does not contain a valid card.'); }
     const raw = tryParse(rawText);
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
         throw new ApiError(422, 'validation', 'Character card does not contain valid JSON.');
@@ -184,6 +205,11 @@ export function normalizeCharacterData(raw: Record<string, any>) {
  * @returns {Promise<Array<{id: string, avatar: string, name: string, chatCount: number, revision: string}>>} Characters
  */
 export async function listCharacters(session: any) {
+    return listCharactersSync(session);
+}
+
+/** Source-synchronous callers share the managed catalog's validation and ordering. */
+export function listCharactersSync(session: any) {
     const files = fs.existsSync(session.directories.characters)
         ? fs.readdirSync(session.directories.characters).filter(file => file.endsWith('.png'))
         : [];
@@ -191,7 +217,7 @@ export async function listCharacters(session: any) {
     for (const file of files) {
         const id = path.parse(file).name;
         try {
-            const character = await readCharacter(session, id);
+            const character = readCharacterSync(session, id);
             const chatsPath = path.join(session.directories.chats, id);
             const chatCount = fs.existsSync(chatsPath)
                 ? fs.readdirSync(chatsPath).filter(name => name.endsWith('.jsonl')).length
@@ -256,7 +282,8 @@ export function resolveChatPath(session: any, characterId: string, chatId: strin
  * @param {string} [characterName] Display name for the greeting
  * @returns {{id: string, fileName: string, characterId: string}} Created chat
  */
-export function createChat(session: import('./session.js').HeadlessSession, characterId: string, chatId: string, firstMessage = '', characterName = characterId, { metadata = {}, macroWarnings = [], regexWarnings = [] }: Record<string, any> = {}) {
+export function createChat(session: import('./session.js').HeadlessSession, characterId: string, chatId: string, firstMessage = '', characterName = characterId,
+    { metadata = {}, macroWarnings = [], regexWarnings = [], swipes, beforeWrite }: { metadata?: Record<string, unknown>; macroWarnings?: string[]; regexWarnings?: string[]; swipes?: string[]; beforeWrite?: () => void } = {}) {
     const filePath = resolveChatPath(session, characterId, chatId);
     if (fs.existsSync(filePath)) {
         throw new ApiError(409, 'conflict', 'Chat already exists.');
@@ -264,9 +291,17 @@ export function createChat(session: import('./session.js').HeadlessSession, char
     const message: ChatMessage[] = firstMessage
         ? [createCharacterMessage(characterName, firstMessage)]
         : [];
+    if (message.length && swipes) {
+        const greeting = message[0];
+        greeting.swipes = swipes;
+        greeting.swipe_info = swipes.map(() => ({ send_date: greeting.send_date, extra: {} }));
+    }
     if (message.length && macroWarnings.length) message[0].extra.native_macro_warnings = macroWarnings;
     if (message.length && regexWarnings.length) message[0].extra.native_regex_warnings = regexWarnings;
-    writeChat(filePath, [{ chat_metadata: metadata }, ...message]);
+    const jsonl = serializeChat([{ chat_metadata: metadata }, ...message]);
+    if (Buffer.byteLength(jsonl) > 8 * 1024 * 1024) throw new ApiError(413, 'validation', 'The character greeting exceeds the transcript size limit.');
+    beforeWrite?.();
+    writeChatBytes(filePath, jsonl);
     return { id: chatId, fileName: path.basename(filePath), characterId };
 }
 
@@ -415,6 +450,10 @@ export function readChat(filePath: string): ChatMessage[] {
         .filter(message => message && typeof message === 'object' && !Array.isArray(message));
 }
 
+function serializeChat(chat: ChatMessage[]) {
+    return chat.map(message => JSON.stringify(message)).join('\n');
+}
+
 /**
  * Writes a ST JSONL chat atomically.
  * @param {string} filePath Chat file path
@@ -422,10 +461,22 @@ export function readChat(filePath: string): ChatMessage[] {
  * @returns {void}
  */
 export function writeChat(filePath: string, chat: Array<Record<string, any>>) {
+    writeChatBytes(filePath, serializeChat(chat));
+}
+
+/** Return the exact JSONL used for the saved variable revision. */
+export function writeBoundedChat(filePath: string, chat: ChatMessage[]) {
+    const jsonl = serializeChat(chat);
+    if (Buffer.byteLength(jsonl) > 8 * 1024 * 1024) throw new ApiError(413, 'validation', 'Chat snapshot exceeds 8 MiB. Existing state has not been changed.');
+    writeChatBytes(filePath, jsonl);
+    return jsonl;
+}
+
+function writeChatBytes(filePath: string, jsonl: string) {
     if (globalThis.DATA_ROOT) acquireGenerationOwner(globalThis.DATA_ROOT);
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     syncDirectory(path.dirname(path.dirname(filePath)));
-    writeFileAtomicSync(filePath, chat.map(message => JSON.stringify(message)).join('\n'), { encoding: 'utf8', mode: 0o600, fsync: true });
+    writeFileAtomicSync(filePath, jsonl, { encoding: 'utf8', mode: 0o600, fsync: true });
     syncDirectory(path.dirname(filePath));
 }
 

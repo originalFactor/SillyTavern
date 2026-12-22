@@ -1,4 +1,4 @@
-import { getRegexedString, regex_placement } from './world-info-runtime/compat/regex.js';
+import { getRegexedString, runRegexScript, regex_placement } from './world-info-runtime/compat/regex.js';
 import { configure } from './world-info-runtime/platform.js';
 export { regex_placement };
 
@@ -29,6 +29,10 @@ export function nativeRegex(session: any, context: any, characterId = '') {
         apply(text: any, placement: any, options: Record<string, any> = {}) {
             configure(frame, getRegexedString);
             return context.run(() => getRegexedString(String(text ?? ''), placement, options));
+        },
+        runScript(script: Record<string, unknown>, text: string) {
+            configure(frame, getRegexedString);
+            return context.run(() => runRegexScript(normalize(script), text));
         },
         warnings: frame.diagnostics,
     };

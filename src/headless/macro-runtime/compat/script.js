@@ -1,5 +1,6 @@
 // Maintained manually from the upstream compatibility sources.
 import { power_user, chat_metadata, characters, this_chid, selected_group, groups, name1, name2, main_api, oai_settings, max_context, amount_gen, nai_settings, getKayraMaxContextTokens, getGroupCharacterCardsLazy, collapseNewlines, getGeneratingModel, accountStorage, onboardingExperimentalMacroEngine, MacroEngine, MacroEnvBuilder } from '../platform.js';
+import { activeFrame } from '../platform.js';
 import { evaluateMacros } from './legacy.js';
 import { formatInstructModeExamples } from './instruct.js';
 export function baseChatReplace(value, name1Override = null, name2Override = null) {
@@ -35,6 +36,7 @@ export function createLazyFields(resolvers) {
     return result;
 }
 
+/** @param {{ chid?: number }} [options] */
 export function getCharacterCardFieldsLazy({ chid = undefined } = {}) {
     const currentChid = chid ?? this_chid;
     const character = characters[currentChid];
@@ -103,6 +105,7 @@ export function getCharacterCardFieldsLazy({ chid = undefined } = {}) {
     return createLazyFields(resolvers);
 }
 
+/** @param {{ chid?: number }} [options] */
 export function getCharacterCardFields({ chid = undefined } = {}) {
     const lazy = getCharacterCardFieldsLazy({ chid });
 
@@ -285,6 +288,11 @@ export function substituteParams(content, options = {}) {
     if (!isOptionsObject) {
         return substituteParamsLegacy.call(this, ...arguments);
     }
+
+    // Card and Persona fields recursively call substituteParams with fresh options.
+    // Only registrations follow the frame; caller overrides stay at their own level.
+    const scriptMacros = activeFrame()?.scriptMacros;
+    if (scriptMacros && !power_user?.experimental_macro_engine) options = scriptMacros.legacyMacroOptions(options);
 
     // Keep the new macro engine behind a feature switch for now
     if (!power_user?.experimental_macro_engine) {

@@ -6,6 +6,9 @@ import { afterAll, beforeAll, describe, expect, jest, test } from '@jest/globals
 
 import { router as apiV1Router } from '../dist/src/endpoints/api-v1.js';
 import { createGroupChat, deleteGroupChat, getGroup, loadGroupCharacters } from '../dist/src/headless/group-management.js';
+import { createMacroContext } from '../dist/src/headless/macros.js';
+import { readHelperMacroConversation } from '../dist/src/headless/tavern-helper-context.js';
+import { readBrowserMacroContext } from '../dist/src/headless/tavern-helper-browser-macro-context.js';
 import { runGroupGeneration } from '../dist/src/headless/group-runtime.js';
 import { runGeneration } from '../dist/src/headless/runtime.js';
 import { prepareProviderSession } from '../dist/src/headless/provider.js';
@@ -278,6 +281,27 @@ describe('API v1 routes', () => {
         fs.unlinkSync(groupFile);
     });
 
+    test.each([false, true])('group generation honors captured active streaming=%s through normal, regenerate and continue', async stream => {
+        const id = `active-stream-${stream}`, groupFile = path.join(directories.groups, `${id}.json`), chatFile = path.join(directories.groupChats, `${id}.jsonl`);
+        const original = readSettings(directories), settings = structuredClone(original); settings.oai_settings.stream_openai = stream;
+        fs.writeFileSync(groupFile, JSON.stringify({ name: id, members: ['Aria.png'], disabled_members: [], activation_strategy: 1, chats: [id], chat_id: id }));
+        fs.writeFileSync(chatFile, JSON.stringify({ chat_metadata: {} }));
+        writeSettings(directories, settings);
+        try {
+            const start = providerRequests.length;
+            for (const type of ['normal', 'regenerate', 'continue']) {
+                const response = await fetch(`${baseUrl}/api/v1/groups/${id}/chats/${id}/generations`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ clientRequestId: `${id}-${type}`, type, ...(type === 'normal' ? { input: 'Streaming group request' } : {}) }) });
+                expect(response.status).toBe(202);
+                expect(await waitForGeneration((await response.json()).requestId)).toMatchObject({ status: 'done', committed: true });
+            }
+            expect(providerRequests.slice(start).map(body => body.stream)).toEqual([stream, stream, stream]);
+            expect(fs.readFileSync(chatFile, 'utf8')).toContain('Mock reply');
+            expect(readSettings(directories)).toEqual(settings);
+        } finally {
+            writeSettings(directories, original); fs.unlinkSync(groupFile); fs.unlinkSync(chatFile);
+        }
+    });
+
     test('group generation API admits one durable request and returns its committed result', async () => {
         const groupFile = path.join(directories.groups, 'api-group.json');
         const chatFile = path.join(directories.groupChats, 'api-group-chat.jsonl');
@@ -535,7 +559,12 @@ export async function afterGeneration(context) { return context.generation.type;
         fs.writeFileSync(groupFile, JSON.stringify({ name: 'Legacy', members: ['Aria.png'], disabled_members: [], activation_strategy: 1, chats: ['legacy-sampling-chat'], chat_id: 'legacy-sampling-chat' }));
         fs.writeFileSync(chatFile, JSON.stringify(greeting));
         const url = `${baseUrl}/api/v1/groups/legacy-sampling/chats/legacy-sampling-chat/sampling`;
+        const noteUrl = `${baseUrl}/api/v1/groups/legacy-sampling/chats/legacy-sampling-chat/author-note`;
         try {
+            const noteInitial = await (await fetch(noteUrl)).json();
+            const note = { prompt: 'Group note', depth: 5, interval: 2, position: 1, role: 2 };
+            const noteSaved = await fetch(noteUrl, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ expectedRevision: noteInitial.revision, note }) });
+            expect(noteSaved.status).toBe(200);
             const initial = await (await fetch(url)).json();
             const saved = await fetch(url, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ expectedRevision: initial.revision, overrides: { temperature: 0.45 } }) });
             expect(saved.status).toBe(200);
@@ -548,6 +577,7 @@ export async function afterGeneration(context) { return context.generation.type;
             expect(providerRequests[start].temperature).toBe(0.45);
             const rows = fs.readFileSync(chatFile, 'utf8').split('\n').map(JSON.parse);
             expect(rows[0].chat_metadata.messenger_sampling).toEqual({ temperature: 0.45 });
+            expect(rows[0].chat_metadata).toMatchObject({ note_prompt: 'Group note', note_depth: 5, note_interval: 2, note_position: 1, note_role: 2 });
             expect(rows[1]).toEqual(greeting);
             expect(rows.slice(2).map(row => row.mes)).toEqual(['Hello', 'Mock reply']);
         } finally {
@@ -590,6 +620,8 @@ export async function afterGeneration(context) { return context.generation.type;
         expect(body.generation.groupContinue).toBe(true);
         expect(body.providers.chatCompletionsOpenAI).toBe(true);
         expect(body.providers.chatCompletionsOpenAICompatible).toBe(false);
+        expect(body.providers.claudeMessages).toBe(true);
+        expect(body.providers.googleAiStudio).toBe(true);
         expect(body.providers.textCompletionSources).toEqual([]);
         expect(body.features.textCompletionRequests).toBe(false);
         expect(body.providers.otherChatCompletionSources).toBe(false);
@@ -597,6 +629,76 @@ export async function afterGeneration(context) { return context.generation.type;
         expect(body.features.swipes).toBe(true);
         expect(body.features.upstreamMacroEngine).toBe(true);
         expect(body.features.advancedMacros).toBe(false);
+    });
+
+    test('creates, reads and empties groups without inventing a macro speaker or bypassing chat fences', async () => {
+        const groupId = 'empty-group-contract';
+        const chatId = 'empty-group-chat';
+        const url = `${baseUrl}/api/v1/groups/${groupId}`;
+        const headers = { 'Content-Type': 'application/json' };
+        const group = { name: 'Empty group', members: [], disabled_members: [], chats: [], chat_id: '' };
+        const created = await fetch(`${baseUrl}/api/v1/groups`, {
+            method: 'POST', headers, body: JSON.stringify({ groupId, group }),
+        });
+        expect(created.status).toBe(201);
+        const initial = await created.json();
+        expect(initial.group.members).toEqual([]);
+        const read = await fetch(url);
+        expect(read.status).toBe(200);
+        expect(await read.json()).toEqual({ ...initial, group: { ...initial.group, id: groupId } });
+        const listed = await (await fetch(`${baseUrl}/api/v1/groups`)).json();
+        expect(listed.find(item => item.id === groupId).group.members).toEqual([]);
+
+        const populated = await fetch(url, { method: 'PUT', headers, body: JSON.stringify({
+            expectedRevision: initial.revision, group: { ...initial.group, members: ['Aria.png'] },
+        }) });
+        expect(populated.status).toBe(200);
+        const populatedDocument = await populated.json();
+        const emptied = await fetch(url, { method: 'PUT', headers, body: JSON.stringify({
+            expectedRevision: populatedDocument.revision, group: { ...populatedDocument.group, members: [] },
+        }) });
+        expect(emptied.status).toBe(200);
+        const emptyDocument = await emptied.json();
+        expect(emptyDocument.group.members).toEqual([]);
+        expect((await fetch(url, { method: 'PUT', headers, body: JSON.stringify({ expectedRevision: populatedDocument.revision, group }) })).status).toBe(409);
+        for (const invalid of [
+            { ...group, members: undefined },
+            { ...group, members: Array.from({ length: 33 }, (_, index) => `Member-${index}.png`) },
+            { ...group, disabled_members: ['../unsafe-avatar.png'] },
+        ]) {
+            expect((await fetch(url, { method: 'PUT', headers, body: JSON.stringify({ expectedRevision: emptyDocument.revision, group: invalid }) })).status).toBe(400);
+        }
+        const attached = await fetch(`${url}/chats`, { method: 'POST', headers, body: JSON.stringify({ chatId, expectedRevision: emptyDocument.revision }) });
+        expect(attached.status).toBe(201);
+        const document = await attached.json();
+        const session = { handle: 'contract-user', directories, settings: readSettings(directories), userName: 'Native User' };
+        const selection = { groupId, chatId };
+        const conversation = readHelperMacroConversation(session, selection);
+        expect(conversation.character).toEqual({});
+        expect(conversation.options.groupContext).toMatchObject({ characters: [], group: { members: [], disabled_members: [] } });
+        expect(conversation.options.groupContext.characterIndex).toBeUndefined();
+        const native = createMacroContext(session, conversation.character, conversation.chat, conversation.options);
+        expect(native.frame.characterIndex).toBeUndefined();
+        expect(native.frame.characterName).toBe('');
+        expect(native.frame.characters).toEqual([]);
+        expect(native.expand('{{char}}|{{group}}|{{groupNotMuted}}')).toBe('||');
+        const browser = await readBrowserMacroContext(session, selection);
+        expect(browser.groups).toMatchObject([{ id: groupId, members: [], disabled_members: [] }]);
+
+        const aliasId = 'empty-group-alias';
+        const alias = await fetch(`${baseUrl}/api/v1/groups`, { method: 'POST', headers, body: JSON.stringify({ groupId: aliasId, group: document.group }) });
+        expect(alias.status).toBe(201);
+        const aliasDocument = await alias.json();
+        const chatBefore = fs.readFileSync(path.join(directories.groupChats, `${chatId}.jsonl`));
+        expect((await fetch(`${url}/chats/${chatId}?expectedRevision=${document.revision}`, { method: 'DELETE' })).status).toBe(409);
+        expect(fs.readFileSync(path.join(directories.groupChats, `${chatId}.jsonl`))).toEqual(chatBefore);
+        const detached = await fetch(`${baseUrl}/api/v1/groups/${aliasId}`, { method: 'PUT', headers, body: JSON.stringify({
+            expectedRevision: aliasDocument.revision, group: { ...aliasDocument.group, chats: [], chat_id: '' },
+        }) });
+        expect(detached.status).toBe(200);
+        const detachedDocument = await detached.json();
+        expect((await fetch(`${baseUrl}/api/v1/groups/${aliasId}?expectedRevision=${detachedDocument.revision}`, { method: 'DELETE' })).status).toBe(200);
+        expect((await fetch(`${url}?expectedRevision=${document.revision}&deleteChats=true`, { method: 'DELETE' })).status).toBe(200);
     });
 
     test('creates and revision-checks native groups and their independent chats', async () => {
@@ -1037,6 +1139,17 @@ export async function afterGeneration(context) { return context.generation.type;
         const chat = await (await fetch(`${baseUrl}/api/v1/chats/Chat?characterId=Aria`)).json();
         expect(chat.messages[0].chat_metadata).toEqual({});
     });
+    test('reads bounded source-format character chat briefs without exposing Helper identity fields', async () => {
+        const response = await fetch(`${baseUrl}/api/v1/characters/Aria/chats/history-brief`);
+        expect(response.status).toBe(200);
+        expect(response.headers.get('cache-control')).toBe('no-store');
+        const [brief] = await response.json();
+        expect(brief).toMatchObject({ file_id: 'Chat', file_name: 'Chat.jsonl', match: true, chat_items: 0, mes: '[The message is empty]' });
+        expect(brief.file_size).toMatch(/^\d+(?:\.\d+)?(?:B|KB|MB)$/);
+        expect(brief.last_mes).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+        expect(brief).not.toHaveProperty('ch_name');
+        expect(brief).not.toHaveProperty('avatar_url');
+    });
 
     test('chat sampling is revision checked and applies to preview and generation', async () => {
         const file = path.join(directories.chats, 'Aria', 'Sampling.jsonl');
@@ -1077,6 +1190,35 @@ export async function afterGeneration(context) { return context.generation.type;
             expect(providerRequests[start + 1]).toMatchObject({ temperature: 0.6, max_tokens: 50 });
             const header = JSON.parse(fs.readFileSync(file, 'utf8').split('\n')[0]);
             expect(header.chat_metadata.unrelated).toBe('kept');
+        } finally { fs.rmSync(file, { force: true }); }
+    });
+
+    test('chat Author\'s Note is revision checked, generation fenced and metadata preserving', async () => {
+        const file = path.join(directories.chats, 'Aria', 'AuthorNote.jsonl');
+        fs.writeFileSync(file, JSON.stringify({ chat_metadata: { unrelated: 'kept' } }));
+        const url = `${baseUrl}/api/v1/chats/AuthorNote/author-note?characterId=Aria`;
+        const headers = { 'Content-Type': 'application/json' };
+        try {
+            const initialResponse = await fetch(url);
+            const initial = await initialResponse.json();
+            expect(initialResponse.headers.get('cache-control')).toBe('no-store');
+            expect(initial.value).toMatchObject({ prompt: expect.any(String), depth: expect.any(Number), interval: expect.any(Number), position: expect.any(Number), role: expect.any(Number) });
+            const note = { prompt: 'Use a concise voice.', depth: 8, interval: 3, position: 2, role: 0 };
+            const saved = await fetch(url, { method: 'PUT', headers, body: JSON.stringify({ expectedRevision: initial.revision, note }) });
+            expect(saved.status).toBe(200);
+            const document = await saved.json();
+            expect(document.value).toEqual(note);
+            const header = JSON.parse(fs.readFileSync(file, 'utf8').split('\n')[0]);
+            expect(header.chat_metadata).toMatchObject({ unrelated: 'kept', note_prompt: note.prompt, note_depth: 8, note_interval: 3, note_position: 2, note_role: 0 });
+            const stale = await fetch(url, { method: 'PUT', headers, body: JSON.stringify({ expectedRevision: initial.revision, note }) });
+            expect(stale.status).toBe(409);
+            const invalid = await fetch(url, { method: 'PUT', headers, body: JSON.stringify({ expectedRevision: document.revision, note: { ...note, depth: 10001 } }) });
+            expect(invalid.status).toBe(400);
+            const active = createGeneration({ handle: 'contract-user', clientRequestId: 'author-note-fence', characterId: 'Aria', chatId: 'AuthorNote', type: 'normal', directories }).record;
+            try {
+                const blocked = await fetch(url, { method: 'PUT', headers, body: JSON.stringify({ expectedRevision: document.revision, note: { ...note, prompt: 'Changed' } }) });
+                expect(blocked.status).toBe(409);
+            } finally { cancel(active); }
         } finally { fs.rmSync(file, { force: true }); }
     });
 
@@ -1210,6 +1352,125 @@ export async function afterGeneration(context) { return context.generation.type;
         expect(after.messages).toEqual(before.messages);
         const acknowledged = await fetch(`${baseUrl}/api/v1/generations/${accepted.requestId}/acknowledge`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ expectedSeq: result.seq }) });
         expect(acknowledged.status).toBe(200);
+    });
+
+    test.each(['normal', 'quiet', 'regenerate', 'continue'])('ordinary prompt overrides match preview, isolate saved data and bind caller identity (%s)', async type => {
+        const chatId = `prompt-overrides-${type}`;
+        const chatFile = path.join(directories.chats, 'Aria', `${chatId}.jsonl`);
+        fs.writeFileSync(chatFile, [
+            { chat_metadata: {} }, { name: 'Native User', is_user: true, mes: 'Stored question' }, { name: 'Aria', is_user: false, mes: 'Stored answer' },
+        ].map(JSON.stringify).join('\n'));
+        const saved = fs.readFileSync(chatFile);
+        const settingsBefore = fs.readFileSync(path.join(dataRoot, 'settings.json'));
+        const cardBefore = fs.readFileSync(path.join(directories.characters, 'Aria.png'));
+        const start = providerRequests.length;
+        const body = { characterId: 'Aria', chatId, type, input: 'HTTP input', clientRequestId: `prompt-overrides-${type}`, promptOverrides: { char_description: 'HTTP DESCRIPTION', scenario: 'HTTP SCENARIO' } };
+        const send = (resource, value = body) => fetch(`${baseUrl}/api/v1/${resource}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(value) });
+        try {
+            const previewResponse = await send('generations/preview');
+            expect(previewResponse.status).toBe(200);
+            const preview = await previewResponse.json();
+            const text = preview.messages.map(message => message.content).join('\n');
+            expect(text).toContain('HTTP DESCRIPTION');
+            expect(text).toContain('HTTP SCENARIO');
+            expect(text).not.toContain('A contract test');
+            expect(providerRequests).toHaveLength(start);
+            expect(fs.readFileSync(chatFile)).toEqual(saved);
+
+            const accepted = await send('generations');
+            expect(accepted.status).toBe(202);
+            const first = await accepted.json();
+            expect((await waitForGeneration(first.requestId)).status).toBe('done');
+            expect(providerRequests).toHaveLength(start + 1);
+            expect(providerRequests[start].messages).toEqual(preview.messages);
+            const duplicate = await send('generations');
+            expect(duplicate.status).toBe(202);
+            expect(await duplicate.json()).toMatchObject({ requestId: first.requestId, idempotent: true });
+            const conflict = await send('generations', { ...body, promptOverrides: { ...body.promptOverrides, scenario: 'CHANGED SCENARIO' } });
+            expect(conflict.status).toBe(409);
+            expect((await conflict.json()).error.code).toBe('conflict');
+            expect(providerRequests).toHaveLength(start + 1);
+            expect(fs.readFileSync(path.join(dataRoot, 'settings.json'))).toEqual(settingsBefore);
+            expect(fs.readFileSync(path.join(directories.characters, 'Aria.png'))).toEqual(cardBefore);
+            if (type === 'quiet') expect(fs.readFileSync(chatFile)).toEqual(saved);
+        } finally {
+            fs.rmSync(chatFile, { force: true });
+        }
+    });
+
+    test('ordinary prompt overrides reject invalid, raw-conflicting and group requests without dispatch', async () => {
+        const start = providerRequests.length;
+        const chatFile = path.join(directories.chats, 'Aria', 'Chat.jsonl');
+        const saved = fs.readFileSync(chatFile);
+        const body = { characterId: 'Aria', chatId: 'Chat', clientRequestId: 'invalid-prompt-overrides', promptOverrides: { scenario: 'Temporary' } };
+        for (const changes of [{ promptOverrides: null }, { promptOverrides: { scenario: 1 } }, { promptOverrides: { endpoint: 'http://127.0.0.1:1' } }, { promptOverrides: { scenario: '界'.repeat(90_000) } }, { rawPrompt: {} }]) {
+            for (const resource of ['generations', 'generations/preview']) {
+                const response = await fetch(`${baseUrl}/api/v1/${resource}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...body, ...changes }) });
+                expect(response.status).toBe(400);
+                expect((await response.json()).error.code).toBe('validation');
+            }
+        }
+        for (const resource of ['preview', 'generations']) {
+            const response = await fetch(`${baseUrl}/api/v1/groups/no-group/chats/Chat/${resource}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+            expect(response.status).toBe(422);
+            expect((await response.json()).error.code).toBe('unsupported');
+        }
+        const generations = await (await fetch(`${baseUrl}/api/v1/generations?characterId=Aria&chatId=Chat`)).json();
+        expect(generations.generations.some(record => record.clientRequestId === body.clientRequestId)).toBe(false);
+        expect(providerRequests).toHaveLength(start);
+        expect(fs.readFileSync(chatFile)).toEqual(saved);
+    });
+
+    test('ordinary history overrides preview without writes and commit only the real submitted turn', async () => {
+        const chatId = 'history-overrides';
+        const chatFile = path.join(directories.chats, 'Aria', `${chatId}.jsonl`);
+        const original = [{ chat_metadata: { note_prompt: 'Stored note', note_interval: 1, note_position: 1, note_depth: 0, note_role: 0 } }, { name: 'Native User', is_user: true, mes: 'Original question' }, { name: 'Aria', is_user: false, mes: 'Original answer' }];
+        fs.writeFileSync(chatFile, original.map(JSON.stringify).join('\n'));
+        const saved = fs.readFileSync(chatFile);
+        const settingsBefore = fs.readFileSync(path.join(dataRoot, 'settings.json'));
+        const start = providerRequests.length;
+        const body = { characterId: 'Aria', chatId, clientRequestId: 'history-overrides', input: 'Fresh real input', maxChatHistory: 0, promptOverrides: { chat_history: {
+            author_note: 'Temporary note', with_depth_entries: false,
+            prompts: [{ role: 'system', content: 'Replacement system' }, { role: 'assistant', content: '{{setvar::history_seen::yes}}Replacement answer' }],
+        } } };
+        const send = (resource, value = body) => fetch(`${baseUrl}/api/v1/${resource}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(value) });
+        try {
+            const capabilities = await (await fetch(`${baseUrl}/api/v1/capabilities`)).json();
+            expect(capabilities.resources.promptHistoryOverrides).toBe(true);
+            const previewResponse = await send('generations/preview');
+            expect(previewResponse.status).toBe(200);
+            const preview = await previewResponse.json();
+            const text = preview.messages.map(message => message.content).join('\n');
+            for (const content of ['Replacement system', 'Replacement answer', 'Fresh real input', 'Temporary note']) expect(text).toContain(content);
+            expect(text).not.toMatch(/Original question|Original answer|Stored note/);
+            expect(fs.readFileSync(chatFile)).toEqual(saved);
+            expect(providerRequests).toHaveLength(start);
+            const response = await send('generations');
+            expect(response.status).toBe(202);
+            const accepted = await response.json();
+            expect((await waitForGeneration(accepted.requestId)).status).toBe('done');
+            expect(providerRequests).toHaveLength(start + 1);
+            expect(providerRequests[start].messages).toEqual(preview.messages);
+            const current = fs.readFileSync(chatFile, 'utf8').trim().split('\n').map(JSON.parse);
+            expect(current.slice(1, 3)).toEqual(original.slice(1));
+            expect(current[0].chat_metadata).toMatchObject({ note_prompt: 'Stored note', variables: { history_seen: 'yes' } });
+            expect(current.slice(3).map(row => row.mes)).toEqual(['Fresh real input', 'Mock reply']);
+            expect((await send('generations', { ...body, promptOverrides: { chat_history: { prompts: [] } } })).status).toBe(409);
+            expect(providerRequests).toHaveLength(start + 1);
+            expect(fs.readFileSync(path.join(dataRoot, 'settings.json'))).toEqual(settingsBefore);
+        } finally {
+            fs.rmSync(chatFile, { force: true });
+        }
+    });
+
+    test.each(['quiet', 'regenerate', 'continue'])('ordinary history overrides reject unsupported turn types before dispatch (%s)', async type => {
+        const start = providerRequests.length;
+        for (const resource of ['generations/preview', 'generations']) {
+            const response = await fetch(`${baseUrl}/api/v1/${resource}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ characterId: 'Aria', chatId: 'Chat', clientRequestId: `rejected-history-${type}`, type, promptOverrides: { chat_history: { prompts: [] } } }) });
+            expect(response.status).toBe(422);
+            expect((await response.json()).error.code).toBe('unsupported');
+        }
+        expect(providerRequests).toHaveLength(start);
     });
 
     test('duplicate clientRequestId is idempotent', async () => {
@@ -1432,6 +1693,10 @@ function startMockProvider() {
             }
             if (request.body.messages.some(message => message.content?.includes('Truncated outcome'))) {
                 response.type('text/event-stream').end('data: {"choices":[{"delta":{"content":"Incomplete"}}]}\n\n');
+                return;
+            }
+            if (request.body.stream === false) {
+                response.json({ choices: [{ index: 0, message: { content: 'Mock reply', reasoning_content: 'Think ' }, finish_reason: 'stop' }] });
                 return;
             }
             response.set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });

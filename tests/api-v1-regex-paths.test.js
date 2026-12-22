@@ -140,6 +140,18 @@ describe('source regex across storage, prompt, editing and read-only display', (
         await req('/characters/Aria/chats', 'POST', { chatId: 'Disabled', firstMessage: 'greet' });
         expect(readChat(path.join(directories.chats, 'Aria/Disabled.jsonl'))[1].mes).toBe('greet');
     });
+    test('card greeting candidates share staged effects, skip an erased main and yield to an explicit firstMessage', async () => {
+        configure([script(2, '/erase/g', ''), script(2, '/greet/g', 'Hello')]);
+        card({ spec: 'chara_card_v2', spec_version: '2.0', data: { name: 'Aria', first_mes: 'erase',
+            alternate_greetings: ['greet {{user}} {{incglobalvar::greetings}}', 'greet {{char}} {{incglobalvar::greetings}}'] } });
+        const route = '/characters/Aria/chats';
+        expect((await req(route, 'POST', { chatId: 'Default' })).status).toBe(201);
+        const row = readChat(path.join(directories.chats, 'Aria/Default.jsonl'))[1];
+        expect(row).toMatchObject({ mes: 'Hello Reader 1', swipes: ['Hello Reader 1', 'Hello Aria 2'], swipe_id: 0 });
+        expect((await req(route, 'POST', { chatId: 'Custom', firstMessage: 'greet once' })).status).toBe(201);
+        expect(readChat(path.join(directories.chats, 'Aria/Custom.jsonl'))[1].swipes).toEqual(['Hello once']);
+        expect(readSettings(directories).extension_settings.variables.global.greetings).toBe(2);
+    });
     test('legacy global display placement is migrated without changing stored settings', async () => {
         const legacy = script(0, '/raw/g', 'legacy view');
         configure([legacy]);

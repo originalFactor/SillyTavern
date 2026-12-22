@@ -6,6 +6,7 @@ import { beforeAll, beforeEach, afterAll, describe, expect, test } from '@jest/g
 import { router } from '../dist/src/endpoints/api-v1.js';
 import { clearGenerations, createGeneration } from '../dist/src/headless/generation-store.js';
 import { readSettings, writeSettings, writeChat, readChat } from '../dist/src/headless/session.js';
+import { getWorldSettings, saveWorldSettings } from '../dist/src/headless/world-info-management.js';
 import { setConfigFilePath } from '../dist/src/util.js';
 import { serverDirectory } from '../dist/src/server-directory.js';
 import { write as writeCard } from '../dist/src/character-card-parser.js';
@@ -28,7 +29,7 @@ beforeAll(async () => {
 beforeEach(() => {
     clearGenerations();
     for (const dir of [directories.worlds, directories.characters, directories.chats, directories.groupChats, path.join(root, 'api-v1-generations')]) { fs.rmSync(dir, { recursive: true, force: true }); fs.mkdirSync(dir, { recursive: true }); }
-    writeSettings(directories, { oai_settings: { custom_api_key: 'must-not-leak', custom_model: 'Independent' }, world_info_settings: { world_info: { globalSelect: [], charLore: [], vendor: 'keep' }, world_info_recursive: true, vendor: { keep: true } }, power_user: { personas: {}, persona_descriptions: {} } });
+    writeSettings(directories, { oai_settings: { custom_api_key: 'must-not-leak', custom_model: 'Independent' }, world_info_settings: { world_info: { globalSelect: [], charLore: [], vendor: 'keep' }, world_info_recursive: true, world_info_budget: 25, world_info_budget_cap: 512, world_info_overflow_alert: true, vendor: { keep: true } }, power_user: { personas: {}, persona_descriptions: {} } });
     writeChat(chatFile(), [{ chat_metadata: { variables: { keep: 3 } }, opaque: true }, { mes: 'History', is_user: true, vendor: 'keep' }]);
 });
 afterAll(async () => { clearGenerations(); delete process.env.SILLYTAVERN_API_V1_ENABLED; if (server) await new Promise(resolve => server.close(resolve)); fs.rmSync(root, { recursive: true, force: true }); });
@@ -64,9 +65,46 @@ describe('revision-checked native World Info management', () => {
         const fresh = edited.value; fresh.settings.world_info.globalSelect = ['Missing'];
         expect((await req('/world-info-settings', 'PUT', { expectedRevision: fresh.revision, settings: fresh.settings })).status).toBe(404);
     });
-    test.each([{ world_info_depth: -1 }, { world_info_recursive: 1 }, { world_info: { globalSelect: ['Book', 'Book'] } }, { world_info: { charLore: [{ name: '..', extraBooks: [] }] } }])('rejects invalid settings without writes: %j', async patch => {
+    test.each([
+        ...['world_info_budget', 'world_info_budget_cap'].flatMap(field => [0, 27.5, Number.MAX_SAFE_INTEGER].map(value => [field, value])),
+        ['world_info_overflow_alert', false],
+    ])('public %s writes expose and revision-check the exact value %s', async (field, value) => {
         const before = (await req('/world-info-settings')).value;
-        expect((await req('/world-info-settings', 'PUT', { expectedRevision: before.revision, settings: { ...before.settings, ...patch } })).status).toBe(400);
+        expect(before.settings).toMatchObject({ world_info_budget: 25, world_info_budget_cap: 512, world_info_overflow_alert: true });
+        expect(JSON.stringify(before)).not.toContain('must-not-leak');
+        const settings = readSettings(directories);
+        settings.oai_settings.custom_model = 'Changed independently';
+        writeSettings(directories, settings);
+        const next = { ...before.settings, [field]: value };
+        const edited = await req('/world-info-settings', 'PUT', { expectedRevision: before.revision, settings: next });
+        expect(edited.status).toBe(200);
+        expect(edited.value.settings).toEqual(next);
+        expect(edited.value.revision).not.toBe(before.revision);
+        expect((await req('/world-info-settings')).value).toEqual(edited.value);
+        expect(readSettings(directories)).toEqual({ ...settings, world_info_settings: next });
+        expect((await req('/world-info-settings', 'PUT', { expectedRevision: before.revision, settings: { ...next, [field]: before.settings[field] } })).status).toBe(409);
+        expect((await req('/world-info-settings')).value).toEqual(edited.value);
+    });
+    test.each(['world_info_budget', 'world_info_budget_cap'])('public %s rejects out-of-range and nonnumeric fields without partial writes', async field => {
+        const before = (await req('/world-info-settings')).value, bytes = fs.readFileSync(path.join(root, 'settings.json'));
+        for (const value of [-1, Number.MAX_SAFE_INTEGER + 1, '25', null, true, [], {}]) {
+            const settings = { ...before.settings, world_info_recursive: false, world_info_budget: 30.5, world_info_budget_cap: 600.5, [field]: value };
+            expect((await req('/world-info-settings', 'PUT', { expectedRevision: before.revision, settings })).status).toBe(400);
+            expect((await req('/world-info-settings')).value).toEqual(before);
+            expect(fs.readFileSync(path.join(root, 'settings.json'))).toEqual(bytes);
+        }
+    });
+    test.each(['world_info_budget', 'world_info_budget_cap'])('native public settings API rejects nonfinite %s before any publication', field => {
+        const session = { directories }, before = getWorldSettings(session), bytes = fs.readFileSync(path.join(root, 'settings.json'));
+        for (const value of [NaN, Infinity, -Infinity]) {
+            expect(() => saveWorldSettings(session, { expectedRevision: before.revision, settings: { ...before.settings, world_info_recursive: false, [field]: value } })).toThrow();
+            expect(getWorldSettings(session)).toEqual(before);
+            expect(fs.readFileSync(path.join(root, 'settings.json'))).toEqual(bytes);
+        }
+    });
+    test.each([{ world_info_depth: -1 }, { world_info_recursive: 1 }, { world_info_overflow_alert: 1 }, { world_info_overflow_alert: null }, { world_info_overflow_alert: 'false' }, { world_info: { globalSelect: ['Book', 'Book'] } }, { world_info: { charLore: [{ name: '..', extraBooks: [] }] } }, { world_info: { charLore: [{ name: 'Aria', extraBooks: [] }, { name: 'Aria', extraBooks: [] }] } }])('rejects invalid settings without writes: %j', async patch => {
+        const before = (await req('/world-info-settings')).value;
+        expect((await req('/world-info-settings', 'PUT', { expectedRevision: before.revision, settings: { ...before.settings, world_info_budget: 30.5, world_info_budget_cap: 600.5, ...patch } })).status).toBe(400);
         expect((await req('/world-info-settings')).value).toEqual(before);
     });
     test('chat binding changes preserve history and unrelated metadata, with stale/active fencing', async () => {

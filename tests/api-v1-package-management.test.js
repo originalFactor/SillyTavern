@@ -8,6 +8,7 @@ import { jest, beforeAll, beforeEach, afterEach, afterAll, test, expect } from '
 
 // Git is entirely simulated: no external network, package code or dependency manager runs.
 let gitMode = 'ok', holdClone, spawnCalls = [];
+const cloneBranches = new Map();
 const commit = 'a'.repeat(40), blobId = 'b'.repeat(40), entryBlobId = 'c'.repeat(40);
 const spawn = jest.fn((command, args, options) => {
     spawnCalls.push({ command, args, options });
@@ -18,7 +19,10 @@ const spawn = jest.fn((command, args, options) => {
         if (args.includes('clone')) {
             if (gitMode === 'failure') { child.stderr.write('https://secret.invalid/?key=must-not-leak'); child.emit('close', 1); return; }
             fs.mkdirSync(path.join(options.cwd, 'repo'));
+            cloneBranches.set(options.cwd, args.includes('--branch') ? args[args.indexOf('--branch') + 1] : 'main');
         } else if (args.includes('rev-parse')) output = commit + '\n';
+        else if (args.includes('symbolic-ref')) output = gitMode === 'invalid-branch' ? 'refs/heads/../escape\n' : `refs/heads/${cloneBranches.get(options.cwd)}\n`;
+        else if (args.includes('ls-remote')) output = `${commit}\t${args.at(-1)}\n`;
         else if (args.includes('ls-tree')) {
             const manifest = gitMode === 'symlink' ? '120000' : '100644';
             const manifestName = gitMode === 'traversal' ? '../escape' : gitMode === 'plugin' ? 'package.json' : 'manifest.json';
@@ -53,7 +57,7 @@ beforeEach(async () => {
     delete process.env.SILLYTAVERN_COMPANION_MODE;
     process.env.SILLYTAVERN_API_V1_ENABLED = 'true';
     process.env.SILLYTAVERN_ENABLEPACKAGEMANAGEMENT = 'true';
-    gitMode = 'ok'; spawnCalls = []; holdClone = undefined;
+    gitMode = 'ok'; spawnCalls = []; holdClone = undefined; cloneBranches.clear();
     root = fs.mkdtempSync(path.join(os.tmpdir(), 'st-package-test-'));
     const directories = Object.fromEntries(Object.entries(USER_DIRECTORY_TEMPLATE).map(([key, value]) => [key, path.join(root, value)]));
     for (const directory of Object.values(directories)) fs.mkdirSync(directory, { recursive: true });
@@ -72,7 +76,7 @@ async function mutate(body, install = true) { return mutatePackages({ ...request
 function installBody(name = 'fixture', kind = 'extension') { return { kind, name, url: 'https://example.invalid/repository.git' }; }
 function managed(name, kind = 'extension') {
     const directory = path.join(kind === 'extension' ? session.directories.extensions : path.join(root, 'plugins'), name); fs.mkdirSync(directory, { recursive: true });
-    fs.writeFileSync(path.join(directory, '.st-managed-package.json'), JSON.stringify({ kind, name, repository: 'https://example.invalid/repository.git', commit }));
+    fs.writeFileSync(path.join(directory, '.st-managed-package.json'), JSON.stringify({ kind, name, repository: 'https://example.invalid/repository.git', commit, branch: 'main' }));
     fs.writeFileSync(path.join(directory, kind === 'extension' ? 'manifest.json' : 'package.json'), JSON.stringify({ version: 'old' })); return directory;
 }
 
@@ -126,8 +130,8 @@ test('requires explicit trust, revision and bounded unique selections', async ()
 });
 test('install is a bounded sanitized Git snapshot, disabled and restart-blocked, never dependency execution', async () => {
     const before = await inventory(); const response = await fetch(url + '/package-management/install', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...installBody(), expectedRevision: before.revision, confirmTrust: true }) });
-    expect(response.status).toBe(200); expect(await response.json()).toMatchObject({ restartRequired: true, results: [{ kind: 'extension', name: 'fixture', ok: true }] });
-    const after = await inventory(); expect(after.revision).not.toBe(before.revision); expect(after.packages[0]).toMatchObject({ manageable: true, commit, version: '1.0', repository: 'https://example.invalid/repository.git' });
+    expect(response.status).toBe(200); const result = await response.json(); expect(result).toMatchObject({ restartRequired: true, results: [{ kind: 'extension', name: 'fixture', ok: true }] });
+    const after = await inventory(); expect(result.revision).toBe(after.revision); expect(after.revision).not.toBe(before.revision); expect(after.packages[0]).toMatchObject({ manageable: true, commit, branch: 'main', version: '1.0', repository: 'https://example.invalid/repository.git' });
     expect(readSettings(session.directories).extension_settings.disabledExtensions).toContain('third-party/fixture');
     expect(packageRestartPending(path.join(session.directories.extensions, 'fixture'))).toBe(true);
     expect(listExtensions(session).find(row => row.id === 'local/fixture').enabled).toBe(false);
@@ -139,7 +143,7 @@ test('server plugin installation uses configured loader root, not per-user exten
     gitMode = 'plugin'; const result = await mutate(installBody('plugin', 'server-plugin'));
     expect(result.results[0].ok).toBe(true); expect(fs.existsSync(path.join(root, 'plugins/plugin/package.json'))).toBe(true); expect(fs.existsSync(path.join(session.directories.extensions, 'plugin'))).toBe(false);
 });
-test.each(['symlink', 'traversal', 'failure'])('rejects hostile repositories (%s), redacts Git detail, cleans staging', async mode => {
+test.each(['symlink', 'traversal', 'failure', 'invalid-branch'])('rejects hostile repositories (%s), redacts Git detail, cleans staging', async mode => {
     gitMode = mode; const result = await mutate(installBody()); expect(result.restartRequired).toBe(false); expect(result.results[0].ok).toBe(false); expect(JSON.stringify(result)).not.toContain('must-not-leak');
     expect(fs.readdirSync(session.directories.extensions)).toEqual([]);
 });
@@ -175,4 +179,103 @@ test('rejects concurrent writes and new generations, and inventory waits for com
 test('generation maintenance fence is released on exceptions', async () => {
     await expect(withPackageMaintenance(async () => { throw new Error('fixture'); })).rejects.toThrow('fixture');
     await expect(withPackageMaintenance(async () => 'ready')).resolves.toBe('ready');
+});
+
+test('REST removal returns the committed revision and keeps admin, trust and revision gates', async () => {
+    const directory = managed('fixture'), before = await inventory();
+    const body = { action: 'remove', packages: [{ kind: 'extension', name: 'fixture' }], expectedRevision: before.revision, confirmTrust: true };
+    const send = value => fetch(url + '/package-management/bulk', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(value) });
+    expect((await send({ ...body, confirmTrust: false })).status).toBe(400);
+    expect((await send({ ...body, expectedRevision: 'stale' })).status).toBe(409);
+    request.user.profile.admin = false;
+    expect((await send(body)).status).toBe(403);
+    request.user.profile.admin = true;
+    const response = await send(body);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ restartRequired: true, revision: (await inventory()).revision, results: [{ kind: 'extension', name: 'fixture', ok: true }] });
+    expect(fs.existsSync(directory)).toBe(false);
+    expect(readSettings(session.directories).extension_settings.disabledExtensions).toContain('third-party/fixture');
+    expect(spawnCalls).toEqual([]);
+});
+
+test('legacy branch metadata is unknown and upgrade fails closed without choosing a branch', async () => {
+    const directory = managed('fixture'), marker = path.join(directory, '.st-managed-package.json');
+    const metadata = JSON.parse(fs.readFileSync(marker, 'utf8')); delete metadata.branch; fs.writeFileSync(marker, JSON.stringify(metadata));
+    const before = await inventory(), settings = readSettings(session.directories);
+    expect(before.packages[0]).not.toHaveProperty('branch');
+    const result = await mutate({ action: 'upgrade', packages: [{ kind: 'extension', name: 'fixture' }] }, false);
+    expect(result).toMatchObject({ restartRequired: false, revision: before.revision, results: [{ ok: false, message: expect.stringContaining('branch is unknown') }] });
+    expect(readSettings(session.directories)).toEqual(settings);
+    expect(fs.existsSync(path.join(directory, 'manifest.json'))).toBe(true);
+    expect(spawnCalls).toEqual([]);
+});
+
+test('explicit legacy reinstall selects and records the real default branch even when the commit matches', async () => {
+    const directory = managed('fixture'), marker = path.join(directory, '.st-managed-package.json');
+    const metadata = JSON.parse(fs.readFileSync(marker, 'utf8')); delete metadata.branch; fs.writeFileSync(marker, JSON.stringify(metadata));
+    const before = await inventory();
+    const result = await mutate({ action: 'reinstall', packages: [{ kind: 'extension', name: 'fixture' }] }, false);
+    expect(result).toMatchObject({ restartRequired: true, results: [{ ok: true }] });
+    expect(result.revision).not.toBe(before.revision);
+    expect(result.revision).toBe((await inventory()).revision);
+    expect(readSettings(session.directories).extension_settings.disabledExtensions).toContain('third-party/fixture');
+    expect(JSON.parse(fs.readFileSync(path.join(directory, 'manifest.json'), 'utf8')).version).toBe('1.0');
+    expect(JSON.parse(fs.readFileSync(marker, 'utf8'))).toMatchObject({ commit, branch: 'main' });
+    expect(packageRestartPending(directory)).toBe(true);
+    expect(spawnCalls.some(call => call.args.includes('clone'))).toBe(true);
+    expect(fs.readdirSync(session.directories.extensions)).toEqual(['fixture']);
+});
+
+test('lifecycle guard fences a stale queued removal before any package or settings publication', async () => {
+    const directory = managed('fixture'), before = await inventory(), settings = readSettings(session.directories);
+    let active = true;
+    const guard = jest.fn(() => { if (!active) throw new Error('owner lost'); });
+    const pending = mutatePackages({ ...request, body: { action: 'remove', packages: [{ kind: 'extension', name: 'fixture' }], expectedRevision: before.revision, confirmTrust: true } }, session, false, guard);
+    active = false;
+    await expect(pending).rejects.toThrow('owner lost');
+    expect(guard).toHaveBeenCalledTimes(2);
+    expect(fs.existsSync(directory)).toBe(true);
+    expect(readSettings(session.directories)).toEqual(settings);
+    expect((await inventory()).revision).toBe(before.revision);
+    expect(packageRestartPending(directory)).toBe(false);
+    expect(spawnCalls).toEqual([]);
+});
+
+test('lifecycle guard after clone rejects stale owner instead of reporting per-item success or publishing', async () => {
+    const directory = managed('fixture'), before = await inventory(), settings = readSettings(session.directories);
+    let active = true; gitMode = 'hold';
+    const pending = mutatePackages({ ...request, body: { action: 'upgrade', packages: [{ kind: 'extension', name: 'fixture' }], expectedRevision: before.revision, confirmTrust: true } }, session, false, () => { if (!active) throw new Error('owner lost'); });
+    const rejected = expect(pending).rejects.toThrow('owner lost');
+    while (!holdClone) await new Promise(resolve => setImmediate(resolve));
+    active = false; gitMode = 'ok'; holdClone(); await rejected;
+    expect(readSettings(session.directories)).toEqual(settings);
+    expect((await inventory()).revision).toBe(before.revision);
+    expect(packageRestartPending(directory)).toBe(false);
+    expect(fs.readdirSync(session.directories.extensions)).toEqual(['fixture']);
+    expect(spawnCalls).toHaveLength(1);
+});
+
+test('inventory rechecks authorization and owner after the serialization wait', async () => {
+    const before = await inventory(); gitMode = 'hold';
+    const pending = mutatePackages({ ...request, body: { ...installBody(), expectedRevision: before.revision, confirmTrust: true } }, session, true);
+    while (!holdClone) await new Promise(resolve => setImmediate(resolve));
+    const viewer = { user: { profile: { admin: true } } };
+    let active = true;
+    const guarded = packageInventory(viewer, session, () => { if (!active) throw new Error('owner lost'); });
+    const revoked = packageInventory(viewer, session);
+    const guardedRejected = expect(guarded).rejects.toThrow('owner lost');
+    const revokedRejected = expect(revoked).rejects.toMatchObject({ status: 403 });
+    active = false; viewer.user.profile.admin = false; gitMode = 'ok'; holdClone();
+    expect((await pending).results[0].ok).toBe(true);
+    await Promise.all([guardedRejected, revokedRejected]);
+    expect((await inventory()).packages).toHaveLength(1);
+});
+
+test.each(['install', 'unknown'])('bulk rejects unsupported action %s without Git or mutation', async action => {
+    const directory = managed('fixture'), before = await inventory(), settings = readSettings(session.directories);
+    await expect(mutatePackages({ ...request, body: { action, packages: [{ kind: 'extension', name: 'fixture' }], expectedRevision: before.revision, confirmTrust: true } }, session, false)).rejects.toMatchObject({ status: 400 });
+    expect(readSettings(session.directories)).toEqual(settings);
+    expect(fs.existsSync(directory)).toBe(true);
+    expect((await inventory()).revision).toBe(before.revision);
+    expect(spawnCalls).toEqual([]);
 });

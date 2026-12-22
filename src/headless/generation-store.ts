@@ -3,10 +3,14 @@ import crypto from 'node:crypto';
 import { clearJournalCache, initializeJournal, journalEntries, legacyUncertain, readClientJournal, readJournal, writeJournal, storageFailure } from './generation-journal.js';
 import { acquireGenerationOwner } from './generation-owner.js';
 import { ApiError, getUserKey } from './contract.js';
+import { isDeepStrictEqual } from 'node:util';
+import type { WorldInfoMacroChanges } from './world-info-runtime/loaded-callback.js';
 
 const TERMINAL_TTL_MS = 5 * 60 * 1000;
 const MAX_RESTORED_RECORDS = 100;
 const MAX_PLUGIN_EVENTS = 64;
+
+export type GenerationCitation = { url: string; title?: string; citedText?: string; startCharIndex?: number; endCharIndex?: number };
 
 export interface GenerationRecord {
     [key: string]: any;
@@ -14,6 +18,8 @@ export interface GenerationRecord {
     userKey: string;
     clientRequestId: string;
     characterId: string;
+    /** An additional read lease only while the worker can still use this card. */
+    sourceSpeakerId?: string;
     chatId: string;
     type: string;
     status: string;
@@ -31,6 +37,8 @@ export interface GenerationRecord {
     committed: boolean;
     providerDispatched?: boolean;
     usage?: Record<string, number> | null;
+    generatedImages?: string[];
+    citations?: GenerationCitation[];
     snapshot?: Record<string, any>;
 }
 
@@ -73,12 +81,82 @@ const idempotency = new Map();
 const restoredDirectories = new Set();
 /** @type {Map<string, Promise<void>>} Per-chat serialization of detached generations */
 const chatLocks = new Map();
+/** Provider progress stays process-local and never becomes part of a durable record. */
+const generationProgressListeners = new WeakMap<GenerationRecord, Set<(text: string, reasoning: string) => void>>();
+/** Browser callback saves update only the live worker's variable namespace. */
+type GenerationMacroVariableUpdate = (variables: Record<string, unknown>) => void;
+const generationMacroVariables = new WeakMap<GenerationRecord, GenerationMacroVariableUpdate>();
+const generationMacroCaptures = new WeakMap<GenerationRecord, { changes: WorldInfoMacroChanges; bytes: number }>();
+/** Only acknowledged saves carrying this record's currently validated callback binding enter this capture. */
+export async function captureGenerationMacroVariables(record: GenerationRecord | undefined, callback: () => Promise<void>): Promise<WorldInfoMacroChanges | void> {
+    if (!record) return callback();
+    if (generationMacroCaptures.has(record)) throw new ApiError(409, 'conflict', 'Generation already owns a World Info variable capture.');
+    const capture = { changes: {} as WorldInfoMacroChanges, bytes: 0 };
+    generationMacroCaptures.set(record, capture);
+    try {
+        await callback();
+        if (shouldStopGeneration(record)) throw new ApiError(409, 'conflict', 'World Info variable capture was cancelled.');
+        return capture.changes;
+    } finally { generationMacroCaptures.delete(record); }
+}
+const committedMacroEffects = new WeakSet<GenerationRecord>();
+/** The browser validates the current ordinary callback binding before this synchronous variable-only save. */
+export function withCommittedGenerationMacroEffects<T>(record: GenerationRecord, save: () => T): T {
+    if (generations.get(record.requestId) !== record || record.restored || record.status !== 'done' || !record.committed || !record.workerActive
+        || !record.acknowledged || record.cancelRequested || record.cancelOutcome || record.error || !record.snapshot?.sourceOrdinaryResult
+        || committedMacroEffects.has(record)) throw new ApiError(409, 'conflict', 'Committed macro effects require their owned ordinary callback.');
+    committedMacroEffects.add(record);
+    try { return save(); } finally { committedMacroEffects.delete(record); }
+}
+export function registerGenerationMacroVariables(record: GenerationRecord, update: (variables: Record<string, unknown>) => void): () => void {
+    generationMacroVariables.set(record, update);
+    return () => { generationMacroVariables.delete(record); };
+}
+export function publishGenerationMacroVariables(record: GenerationRecord, variables: Record<string, unknown>, scope: 'chat' | 'global' = 'chat', before: Record<string, unknown> = {}): void {
+    if (scope === 'chat') generationMacroVariables.get(record)?.(variables);
+    const capture = generationMacroCaptures.get(record);
+    if (!capture || shouldStopGeneration(record)) return;
+    const changes = capture.changes[scope] ??= new Map();
+    for (const key of new Set([...Object.keys(before), ...Object.keys(variables)])) {
+        if (Object.hasOwn(before, key) === Object.hasOwn(variables, key) && isDeepStrictEqual(before[key], variables[key])) continue;
+        const value: [] | [unknown] = Object.hasOwn(variables, key) ? [variables[key]] : [];
+        capture.bytes += Buffer.byteLength(JSON.stringify([key, value]));
+        if (capture.bytes > 16_777_216) throw new ApiError(413, 'validation', 'World Info callback variable changes exceed their size limit.');
+        changes.set(key, value);
+    }
+    if (scope === 'global') {
+        capture.changes.globalsOriginalDigest ??= crypto.createHash('sha256').update(JSON.stringify(before)).digest('hex');
+        capture.changes.globalsBaseline = variables;
+    }
+}
 let packageMaintenance = false;
 /** Fence every user's generation admission while privileged package files change. */
 export async function withPackageMaintenance<T>(work: () => Promise<T>): Promise<T> {
     if (packageMaintenance || [...generations.values()].some(record => !isTerminal(record.status) || record.workerActive)) throw new ApiError(409, 'conflict', 'Wait for active generations or package operations to finish.');
     packageMaintenance = true;
     try { return await work(); } finally { packageMaintenance = false; }
+}
+
+/** In-memory liveness only; history writes must still use assertChatIdle. */
+export function hasActiveChatGeneration(handle: string, characterId: string, chatId: string, targetKind = 'character'): boolean {
+    const userKey = getUserKey(handle);
+    for (const record of generations.values()) {
+        if ((record.targetKind ?? 'character') === targetKind && record.userKey === userKey && (targetKind === 'group' || record.characterId === characterId) && record.chatId === chatId && (!isTerminal(record.status) || record.workerActive)) return true;
+    }
+    return false;
+}
+
+/** Cancel only live in-process work in the caller's selected account and chat. */
+export function cancelActiveChatGeneration(handle: string, characterId: string, chatId: string, directories: { root: string }, targetKind = 'character'): boolean {
+    const userKey = getUserKey(handle);
+    let stopped = false;
+    // Groups sharing one file block each other's writes, but do not own each other's turns.
+    for (const record of generations.values()) {
+        if ((record.targetKind ?? 'character') !== targetKind || record.userKey !== userKey || record.directories?.root !== directories.root
+            || record.characterId !== characterId || record.chatId !== chatId || isTerminal(record.status)) continue;
+        if (cancel(record)) stopped = true;
+    }
+    return stopped;
 }
 
 /**
@@ -91,13 +169,16 @@ export async function withPackageMaintenance<T>(work: () => Promise<T>): Promise
  * @param {string} chatId Chat identifier
  * @returns {void}
  */
-export function assertChatIdle(handle: string, characterId: string, chatId: string, directories: any = null, targetKind = 'character') {
+export function assertChatIdle(handle: string, characterId: string, chatId: string, directories: any = null, targetKind = 'character', owner?: GenerationRecord) {
     if (directories) restoreGenerations(directories);
     const userKey = getUserKey(handle);
+    if (owner && (generations.get(owner.requestId) !== owner || owner.userKey !== userKey || owner.directories?.root !== directories?.root
+        || (owner.targetKind ?? 'character') !== targetKind || owner.characterId !== characterId || owner.chatId !== chatId
+        || !owner.workerActive || shouldStopGeneration(owner) && !committedMacroEffects.has(owner))) throw new ApiError(409, 'conflict', 'The generation no longer owns this chat. No variable effects were saved.');
     for (const record of generations.values()) {
-        if ((record.targetKind ?? 'character') === targetKind && record.userKey === userKey && (targetKind === 'group' || record.characterId === characterId) && record.chatId === chatId && (!isTerminal(record.status) || record.workerActive)) {
-            throw new ApiError(409, 'conflict', 'This chat has an active generation. Stop it and wait for completion before changing history.');
-        }
+        if (record !== owner && (record.targetKind ?? 'character') === targetKind && record.userKey === userKey
+            && (targetKind === 'group' || record.characterId === characterId) && record.chatId === chatId
+            && (!isTerminal(record.status) || record.workerActive)) throw new ApiError(409, 'conflict', 'This chat has an active generation. Stop it and wait for completion before changing history.');
     }
     for (const entry of directories ? journalEntries(directories) : []) {
         const record = generations.get(entry.requestId) ?? entry;
@@ -115,7 +196,7 @@ export function assertCharacterIdle(handle: string, characterId: string, directo
     if (directories) restoreGenerations(directories);
     const userKey = getUserKey(handle);
     for (const record of generations.values()) {
-        if ((record.targetKind ?? 'character') === targetKind && record.userKey === userKey && record.characterId === characterId && (!isTerminal(record.status) || record.workerActive)) {
+        if ((record.targetKind ?? 'character') === targetKind && record.userKey === userKey && (record.characterId === characterId || record.sourceSpeakerId === characterId) && (!isTerminal(record.status) || record.workerActive)) {
             throw new ApiError(409, 'conflict', `This ${targetKind} has an active generation. Wait for it to finish before changing it.`);
         }
     }
@@ -147,7 +228,7 @@ export async function withChatLock(chatPath: string, work: any) {
 }
 
 const memoryKey = (directories: any, userKey: any, clientRequestId: any) => `${directories?.root ?? ''}:${userKey}:${clientRequestId}`;
-function clientId(value: any) {
+function clientId(value: unknown): string {
     if (typeof value !== 'string' || !value || value.length > 200) throw new ApiError(400, 'validation', 'clientRequestId must be a non-empty string up to 200 characters.');
     return value;
 }
@@ -161,9 +242,9 @@ export function persistGeneration(directories: any, record: any) {
     if (globalThis.DATA_ROOT) acquireGenerationOwner(globalThis.DATA_ROOT);
     const body = Object.fromEntries([
         'requestId', 'userKey', 'clientRequestId', 'characterId', 'chatId', 'type', 'targetKind',
-        'fingerprint', 'status', 'seq', 'text', 'reasoning', 'error', 'committed',
+        'fingerprint', 'status', 'seq', 'text', 'reasoning', 'reasoningSignature', 'error', 'committed',
         'cancelOutcome', 'cancelRequested', 'providerDispatched', 'drained',
-        'acknowledged', 'usage', 'usageByCall', 'providerCallCount', 'groupProgress', 'pluginEvents', 'toolCalls', 'toolBatches', 'clientTools', 'createdAt', 'finishedAt', 'snapshot',
+        'acknowledged', 'usage', 'usageByCall', 'providerCallCount', 'groupProgress', 'pluginEvents', 'toolCalls', 'toolBatches', 'clientTools', 'createdAt', 'finishedAt', 'snapshot', 'generatedImages', 'citations',
     ].map(key => [key, record[key] ?? null]));
     writeJournal(directories, body);
     record.lastPersistedAt = Date.now();
@@ -177,7 +258,7 @@ function hydrate(body: any, directories: any) {
     const legacyAmbiguous = legacyUncertain(body);
     const storedFullText = body.type === 'quiet' ? body.snapshot?.text : body.snapshot?.message?.mes;
     const repairedText = typeof storedFullText === 'string' && typeof body.text === 'string' && body.text.length === 64 * 1024 && storedFullText.length > body.text.length && storedFullText.startsWith(body.text) ? storedFullText : String(body.text ?? '');
-    const quietCommitFix = body.type === 'quiet' && body.status === 'done' && body.committed;
+    const quietCommitFix = body.type === 'quiet' && body.status === 'done' && body.committed && body.snapshot?.sourceQuietUserMessage?.state !== 'committed';
     const record: GenerationRecord = {
         ...body, text: repairedText, reasoning: String(body.reasoning ?? ''),
         status: inFlight || (legacyAmbiguous && body.status === 'error') ? 'unknown' : body.status,
@@ -187,7 +268,7 @@ function hydrate(body: any, directories: any) {
         providerDispatched: body.providerDispatched ?? (inFlight || legacyAmbiguous || body.status === 'done'),
         usageByCall: Array.isArray(body.usageByCall) ? body.usageByCall : [],
         providerCallCount: Number.isSafeInteger(body.providerCallCount) && body.providerCallCount >= 0 ? body.providerCallCount : 0,
-        events: [], subscribers: new Set(), controller: new AbortController(),
+        events: [], subscribers: new Set(), cancelListeners: new Set(), controller: new AbortController(),
         heartbeat: null, directories, workerActive: false, drained: true,
         acknowledged: inFlight || legacyAmbiguous ? false : body.acknowledged === true || (body.acknowledged == null && body.status === 'done'),
         restored: true, lastPersistedAt: 0,
@@ -219,9 +300,12 @@ export function restoreGenerations(directories: any) {
     return restored;
 }
 
-export function createGeneration({ handle, clientRequestId, characterId, chatId, type, directories, requestIdentity, reservationOnly = false, targetKind = 'character' }: any) {
+export function createGeneration({ handle, clientRequestId: rawClientRequestId, characterId, chatId, type, directories, requestIdentity, reservationOnly = false, targetKind = 'character' }: {
+    handle: string; clientRequestId: unknown; characterId: string; chatId: string; type: string;
+    directories?: { root: string }; requestIdentity?: unknown; reservationOnly?: boolean; targetKind?: string;
+}) {
     if (packageMaintenance) throw new ApiError(409, 'conflict', 'Package maintenance is in progress. No generation was admitted.');
-    clientId(clientRequestId);
+    const clientRequestId = clientId(rawClientRequestId);
     if (!['character', 'group'].includes(targetKind)) throw new ApiError(400, 'validation', 'Unknown generation target kind.');
     if (directories) restoreGenerations(directories);
     const userKey = getUserKey(handle);
@@ -251,7 +335,7 @@ export function createGeneration({ handle, clientRequestId, characterId, chatId,
         controller: new AbortController(), heartbeat: null, createdAt: Date.now(), error: null,
         cancelOutcome: null, cancelRequested: false, providerDispatched: false,
         workerActive: false, drained: true, acknowledged: false,
-        committed: false, usage: null, usageByCall: [], providerCallCount: 0, pluginEvents: [], restored: false, directories: directories ?? null,
+        committed: false, usage: null, usageByCall: [], providerCallCount: 0, pluginEvents: [], cancelListeners: new Set(), restored: false, directories: directories ?? null,
     };
     // Neither the record nor a billable worker is published before the snapshot
     // and permanent client-key index are both synchronized.
@@ -343,6 +427,39 @@ function persistOutcome(record: any) {
 
 export const shouldStopGeneration = (record: any) => record.cancelRequested || isTerminal(record.status);
 
+/** Registers an in-memory observer for an admitted cancellation. */
+export function onGenerationCancellation(record: any, listener: (outcome: string) => void): () => void {
+    (record.cancelListeners ??= new Set()).add(listener);
+    return () => record.cancelListeners?.delete(listener);
+}
+/** Registers an in-process observer for credential-redacted provider progress. */
+export function subscribeGenerationProgress(record: GenerationRecord, listener: (text: string, reasoning: string) => void): () => void {
+    let listeners = generationProgressListeners.get(record);
+    if (!listeners) generationProgressListeners.set(record, listeners = new Set());
+    listeners.add(listener);
+    let subscribedRecord: GenerationRecord | undefined = record;
+    let subscribedListeners: Set<(text: string, reasoning: string) => void> | undefined = listeners;
+    let subscribedListener: ((text: string, reasoning: string) => void) | undefined = listener;
+    return () => {
+        const target = subscribedRecord;
+        const currentListeners = subscribedListeners;
+        const currentListener = subscribedListener;
+        if (!target || !currentListeners || !currentListener) return;
+        currentListeners.delete(currentListener);
+        if (!currentListeners.size) generationProgressListeners.delete(target);
+        subscribedRecord = undefined;
+        subscribedListeners = undefined;
+        subscribedListener = undefined;
+    };
+}
+
+/** Notifies private progress observers with the latest cumulative provider output. */
+export function publishGenerationProgress(record: GenerationRecord): void {
+    const listeners = generationProgressListeners.get(record);
+    if (!listeners?.size) return;
+    for (const listener of listeners) listener(record.text, record.reasoning);
+}
+
 /** Persist the selected speaker order before any group provider request. */
 export function prepareGroupProgress(record: any, members: any, previousGenerationIds: any = []) {
     if (record.targetKind !== 'group' || shouldStopGeneration(record) || record.groupProgress || record.providerDispatched) {
@@ -389,6 +506,7 @@ export function beginGeneration(record: any) {
 export function markProviderDispatched(record: any) {
     if (shouldStopGeneration(record)) throw new ApiError(409, 'conflict', 'Generation was cancelled before provider dispatch.');
     record.providerDispatched = true;
+    record.reasoningSignature = null;
     if (record.targetKind === 'group' || record.clientTools) {
         record.providerCallCount = (record.providerCallCount ?? 0) + 1;
         record.usageByCall ??= [];
@@ -402,8 +520,9 @@ export function endGeneration(record: any) {
     record.drained = true;
     if (record.cancelRequested && (!isTerminal(record.status) || record.workerActive)) {
         record.status = 'cancelled';
-        record.cancelOutcome = record.providerDispatched ? 'unknown' : 'cancelled';
-        record.acknowledged = !record.providerDispatched;
+        const uncertain = record.providerDispatched || record.snapshot?.sourceQuietUserMessage;
+        record.cancelOutcome = uncertain ? 'unknown' : 'cancelled';
+        record.acknowledged = !uncertain;
         persistOutcome(record);
         emit(record, record.status === 'cancelled' ? 'cancelled' : 'error', { outcome: record.cancelOutcome, committed: record.committed, drained: true, ...record.error });
         finish(record);
@@ -592,7 +711,11 @@ export function cancel(record: any, outcome = 'requested') {
     record.cancelOutcome = outcome;
     record.status = 'cancelling';
     record.controller.abort();
-    persistOutcome(record);
+    if (persistOutcome(record) && record.status === 'cancelling') {
+        for (const listener of record.cancelListeners ?? []) {
+            try { listener(outcome); } catch { /* cancellation observers cannot alter durable cancellation */ }
+        }
+    }
     emit(record, 'stage', { stage: 'cancelling', outcome });
     if (!record.workerActive) endGeneration(record);
     return true;
@@ -673,6 +796,7 @@ export function snapshot(record: any) {
         seq: record.seq,
         text: record.text,
         reasoning: record.reasoning,
+        reasoningSignature: record.reasoningSignature ?? null,
         error: record.error,
         committed: record.committed,
         drained: record.drained !== false,
@@ -680,6 +804,8 @@ export function snapshot(record: any) {
         providerDispatched: record.providerDispatched === true,
         cancelOutcome: record.cancelOutcome,
         usage: record.usage ?? null,
+        generatedImages: record.generatedImages ?? [],
+        ...(record.citations?.length ? { citations: record.citations } : {}),
         toolCalls: record.toolCalls ?? [],
         toolBatches: record.toolBatches ?? [],
         usageByCall: record.targetKind === 'group' || record.clientTools ? record.usageByCall ?? [] : undefined,

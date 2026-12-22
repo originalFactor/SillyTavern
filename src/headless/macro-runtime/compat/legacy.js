@@ -6,7 +6,7 @@ import { timestampToMoment, isDigitsOnly, getStringHash, escapeRegex, uuidv4 } f
 import { textgenerationwebui_banned_in_macros } from '../platform.js';
 import { getInstructMacros } from '../platform.js';
 import { getVariableMacros } from '../platform.js';
-import { isMobile } from '../platform.js';
+import { isMobile, getUserAvatarPath, getCharAvatarPath } from '../platform.js';
 import { inject_ids } from '../platform.js';
 import { initRegisterMacros, macros as macroSystem } from './system.js';
 import { power_user } from '../platform.js';
@@ -743,6 +743,9 @@ export function initMacros() {
         );
         initLastGenerationType();
     }
+
+    MacrosParser.registerMacro('userAvatarPath', getUserAvatarPath, 'Returns the current Persona avatar path.');
+    MacrosParser.registerMacro('charAvatarPath', getCharAvatarPath, 'Returns the current character avatar path.');
 
     // TODO: Needs to be moved once old macros are deprecated and removed
     initRegisterMacros();

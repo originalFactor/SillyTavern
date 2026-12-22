@@ -51,6 +51,13 @@ describe('durable caller identity and failure handling', () => {
         expect(snapshot(restored).usageByCall).toEqual([{ promptTokens: 10, completionTokens: 4 }, null, { totalTokens: 8 }]);
         expect(restored.status).toBe('unknown');
     });
+    test('retains provider citation metadata across generation restoration', () => {
+        const record = createGeneration(options()).record;
+        record.citations = [{ url: 'https://example.invalid/source', title: 'Search source', citedText: 'A bounded excerpt.', startCharIndex: 2, endCharIndex: 19 }];
+        persistGeneration(directories, record);
+        clearGenerations();
+        expect(snapshot(getGeneration(record.requestId, 'owner', directories)).citations).toEqual(record.citations);
+    });
     test('retains character usage behavior and accepts older group records', () => {
         const character = createGeneration(options()).record;
         setUsage(character, { prompt_tokens: 2 });
@@ -152,14 +159,44 @@ describe('durable caller identity and failure handling', () => {
         clearGenerations();
         expect(getGeneration(requestId, 'owner', directories).text).toBe(text);
     });
+    test('source quiet user-message commit survives hydration while legacy quiet repair remains separate', () => {
+        const record = createGeneration(options({ type: 'quiet', targetKind: 'group' })).record;
+        beginGeneration(record);
+        complete(record, { text: '', sourceRawResult: '', sourceQuietUserMessage: { state: 'committed' }, requiresReview: true }, { committed: true });
+        endGeneration(record); clearGenerations();
+        const restored = getGeneration(record.requestId, 'owner', directories);
+        expect(restored).toMatchObject({ status: 'done', committed: true, providerDispatched: false, snapshot: { sourceQuietUserMessage: { state: 'committed' } } });
+        expect(createGeneration(options({ type: 'quiet', targetKind: 'group' })).existing).toBe(true);
+    });
+    test.each(['attempted', 'committed'])('source quiet %s publication cancellation is unresolved without inventing provider dispatch', state => {
+        const record = createGeneration(options({ type: 'quiet', targetKind: 'group' })).record;
+        beginGeneration(record);
+        record.snapshot = { sourceQuietUserMessage: { state }, requiresReview: true };
+        record.committed = state === 'committed';
+        persistGeneration(directories, record);
+        cancel(record); endGeneration(record); clearGenerations();
+        const restored = getGeneration(record.requestId, 'owner', directories);
+        expect(restored).toMatchObject({ status: 'cancelled', cancelOutcome: 'unknown', acknowledged: false, providerDispatched: false, committed: state === 'committed' });
+        expect(() => createGeneration(options({ clientRequestId: 'new', type: 'quiet', targetKind: 'group', characterId: 'SharedOtherGroup' }))).toThrow(/unresolved generation/i);
+    });
+    test.each(['attempted', 'committed'])('interrupted source quiet %s publication restores as unknown without replay or provider dispatch', state => {
+        const record = createGeneration(options({ type: 'quiet', targetKind: 'group' })).record;
+        beginGeneration(record);
+        record.snapshot = { sourceQuietUserMessage: { state }, requiresReview: true };
+        record.committed = state === 'committed';
+        persistGeneration(directories, record); clearGenerations();
+        expect(getGeneration(record.requestId, 'owner', directories)).toMatchObject({ status: 'unknown', cancelOutcome: 'unknown', providerDispatched: false, acknowledged: false, committed: state === 'committed' });
+        expect(createGeneration(options({ type: 'quiet', targetKind: 'group' })).existing).toBe(true);
+        expect(() => assertChatIdle('owner', 'AnotherSharedGroup', 'Chat', directories, 'group')).toThrow(/unresolved generation/i);
+    });
     test('refuses admission if its journal path cannot be written', () => {
         fs.writeFileSync(path.join(root, 'api-v1-generations'), 'not a directory');
         expect(() => createGeneration(options())).toThrow('storage');
     });
     test('an index synchronization failure remains recoverable without creating a second identity', () => {
         const original = fs.fsyncSync.bind(fs);
-        let syncs = 0;
-        jest.spyOn(fs, 'fsyncSync').mockImplementation(fd => { if (++syncs === 5) throw new Error('injected index sync failure'); return original(fd); });
+        let fileSyncs = 0;
+        jest.spyOn(fs, 'fsyncSync').mockImplementation(fd => { if (fs.fstatSync(fd).isFile() && ++fileSyncs === 2) throw new Error('injected index sync failure'); return original(fd); });
         expect(() => createGeneration(options())).toThrow('storage');
         jest.restoreAllMocks();
         const priorFiles = fs.readdirSync(path.join(root, 'api-v1-generations')).filter(name => /^[a-f0-9-]{36}\.json$/.test(name));
