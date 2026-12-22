@@ -31,15 +31,32 @@ const EXTRA_FILES = [
     'src/headless/prompt-runtime/compat/manifest.json',
     'default/content/settings.json',
     'default/content/default_Seraphina.png',
+    'default/content/companion-user.png',
+    'default/content/source-avatars/ai4.png',
+    'default/content/source-avatars/five.png',
+    'default/content/source-avatars/quill.png',
+    'default/content/source-avatars/user-default.png',
+    'default/content/source-sounds/message.mp3',
+    'default/content/source-fontawesome/fontawesome.min.css',
+    'default/content/source-fontawesome/solid.min.css',
+    'default/content/source-fontawesome/fa-solid-900.woff2',
+    'default/content/source-fontawesome/LICENSE.txt',
     'default/config.yaml',
     // Loaded via `new URL('./plugin-worker.js', import.meta.url)`, not an import
     // specifier, so the graph walker cannot discover it.
     'dist/src/headless/plugin-worker.js',
     'dist/src/headless/prompt-worker.js',
+    'dist/src/headless/source-token-worker.js',
+    'dist/src/headless/extension-vm-worker.js',
+    'dist/src/headless/extension-vm-environment.txt',
+    'dist/src/headless/extension-runtime/display-macro-runtime.js',
 ];
 /** Non-JS data directories referenced at runtime. */
 const DATA_DIRECTORIES = [
     'default/content/presets',
+    'default/content/themes',
+    'default/content/tokenizers',
+    'default/content/source-model-icons',
     'compat-source/upstream/scripts/extensions',
 ];
 
@@ -59,6 +76,12 @@ function specifiers(source) {
         /\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)/g,
         /\bimport\s*['"]([^'"]+)['"]/g,
     ];
+    // Vite may rename createRequire bindings (for example require$1). Follow
+    // those local aliases rather than omitting their production dependency.
+    for (const [, name] of source.matchAll(/\b(?:const|let|var)\s+([a-zA-Z_$][\w$]*)\s*=\s*createRequire\s*\(/g)) {
+        const escaped = name.replaceAll('$', '\\$');
+        patterns.push(new RegExp(String.raw`(?<![\w$])${escaped}\s*\(\s*['"]([^'"]+)['"]`, 'g'));
+    }
     for (const pattern of patterns) {
         for (const match of source.matchAll(pattern)) result.push(match[1]);
     }
@@ -176,7 +199,6 @@ function main() {
         }
     }
     for (const directory of DATA_DIRECTORIES) copyEntry(directory, out);
-    fs.copyFileSync(path.join(ROOT, 'compat-source/upstream/img/user-default.png'), path.join(out, 'default/content/companion-user.png'));
     const total = countFiles(out);
     writeManifest(out, total);
     console.log(JSON.stringify({ type: 'bundle_ready', out, files: total, modules: seen.size, externalPackages: [...external].sort() }));

@@ -10,6 +10,7 @@ declare module 'droll' {
 
 declare module 'ws' {
     export class WebSocketServer {
+        clients: Set<any>;
         constructor(options?: any);
         on(event: string, listener: (...args: any[]) => void): this;
         emit(event: string, ...args: any[]): boolean;

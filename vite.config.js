@@ -4,6 +4,7 @@ import path from 'node:path';
 import { builtinModules } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { defineConfig, version as viteVersion } from 'vite';
+import { build as bundleJavaScript } from 'esbuild';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const packageJson = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
@@ -65,6 +66,23 @@ export default defineConfig(({ command, mode }) => {
     return {
         root,
         appType: 'custom',
+        plugins: [{
+            name: 'extension-vm-environment',
+            async generateBundle() {
+                const result = await bundleJavaScript({
+                    entryPoints: [path.join(root, 'src/headless/extension-vm-environment.js')],
+                    bundle: true, write: false, platform: 'browser', format: 'iife', target: 'es2022',
+                });
+                this.emitFile({ type: 'asset', fileName: 'src/headless/extension-vm-environment.txt', source: result.outputFiles[0].text });
+                const display = await bundleJavaScript({
+                    entryPoints: [path.join(root, 'src/headless/extension-runtime/display-library.js')],
+                    bundle: true, write: false, platform: 'browser', format: 'iife', target: 'es2022',
+                    globalName: '__extensionDisplayMacroRuntime',
+                    alias: { 'node:crypto': path.join(root, 'src/headless/extension-runtime/browser-crypto.js') },
+                });
+                this.emitFile({ type: 'asset', fileName: 'src/headless/extension-runtime/display-macro-runtime.js', source: display.outputFiles[0].text });
+            }
+        }],
         build: {
             outDir: 'dist',
             emptyOutDir: true,
