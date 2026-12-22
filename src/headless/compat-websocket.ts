@@ -1,6 +1,8 @@
 /** Authenticated, bounded WebSocket transport for Messenger extension RPC. */
 import crypto from 'node:crypto';
 import { WebSocketServer } from 'ws';
+import { createExtensionWebSocket } from './extension-websocket.js';
+import type { HeadlessSession } from './session.js';
 
 const MAX_MESSAGE_BYTES = 1024 * 1024;
 const MAX_DEADLINE_MS = 30_000;
@@ -33,12 +35,17 @@ function validRequest(message: any) {
  * @param {string} token
  * @param {number} port
  */
-export function attachCompatWebSocket(server: any, token: string, port: number) {
+export function attachCompatWebSocket(server: any, token: string, port: number, directories?: HeadlessSession['directories']) {
     const tokenBytes = Buffer.from(token, 'hex');
     const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE_BYTES, perMessageDeflate: false });
+    const extensionSockets = directories ? createExtensionWebSocket(token, port, directories) : undefined;
     server.on('upgrade', (request: any, socket: any, head: any) => {
         let pathname;
         try { pathname = new URL(request.url ?? '/', 'http://127.0.0.1').pathname; } catch { socket.destroy(); return; }
+        if (pathname === '/api/v1/extensions/runtime/ws' && extensionSockets) {
+            extensionSockets.handleUpgrade(request, socket, head, (ws: any) => extensionSockets.emit('connection', ws, request));
+            return;
+        }
         if (pathname !== '/compat/ws') { socket.destroy(); return; }
         if (!capabilityMatches(request.headers.authorization, tokenBytes)) {
             socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
@@ -116,5 +123,11 @@ export function attachCompatWebSocket(server: any, token: string, port: number) 
             ids.clear();
         });
     });
-    return { close: () => new Promise(resolve => wss.close(resolve)) };
+    return { close: async () => {
+        for (const client of extensionSockets?.clients ?? []) client.terminate();
+        await Promise.all([
+            new Promise(resolve => wss.close(resolve)),
+            ...(extensionSockets ? [new Promise(resolve => extensionSockets.close(resolve))] : []),
+        ]);
+    } };
 }

@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { types as utilTypes } from 'node:util';
 import type { Request, RequestHandler, Response, NextFunction } from 'express';
 
 export const API_V1_VERSION = '1.0.0';
@@ -142,6 +143,66 @@ export function requireObject(value: unknown, name: string): Record<string, unkn
     return value;
 }
 
+/** Detach data properties without calling getters, proxy traps or toJSON in a script VM. */
+export function detachBoundedJson(input: unknown, maxBytes: number, label: string, allowVmObjects = false, internalAccessors?: WeakMap<object, readonly string[]>, ignoredSymbol?: symbol): unknown {
+    const invalid = () => new ApiError(400, 'validation', label + ' must be bounded plain JSON.');
+    let bytes = 0, nodes = 0;
+    const charge = (size: number) => { if ((bytes += size) > maxBytes) throw invalid(); };
+    const text = (value: string) => {
+        if (value.length > maxBytes) throw invalid();
+        charge(Buffer.byteLength(JSON.stringify(value)));
+    };
+    const copy = (value: unknown, depth: number): unknown => {
+        if (++nodes > 262_144 || depth > 96) throw invalid();
+        if (value === null || typeof value === 'boolean' || typeof value === 'number' && Number.isFinite(value)) {
+            charge(String(value).length);
+            return value;
+        }
+        if (typeof value === 'string') { text(value); return value; }
+        if (!value || typeof value !== 'object' || utilTypes.isProxy(value)) throw invalid();
+        if (Array.isArray(value)) {
+            if (Object.getOwnPropertySymbols(value).length || Object.getOwnPropertyNames(value).length !== value.length + 1) throw invalid();
+            charge(2 + Math.max(0, value.length - 1));
+            const result: unknown[] = [];
+            for (let index = 0; index < value.length; index++) {
+                const descriptor = Object.getOwnPropertyDescriptor(value, String(index));
+                if (!descriptor || !Object.hasOwn(descriptor, 'value') || !descriptor.enumerable) throw invalid();
+                result.push(copy(descriptor.value, depth + 1));
+            }
+            return result;
+        }
+        const prototype = Object.getPrototypeOf(value);
+        if (prototype !== Object.prototype) {
+            if (!allowVmObjects) throw invalid();
+            if (prototype !== null) {
+                if (utilTypes.isProxy(prototype) || Object.getPrototypeOf(prototype) !== null) throw invalid();
+                const constructor = Object.getOwnPropertyDescriptor(prototype, 'constructor')?.value;
+                if (typeof constructor !== 'function' || Function.prototype.toString.call(constructor) !== Function.prototype.toString.call(Object)) throw invalid();
+            }
+        }
+        if (Object.getOwnPropertySymbols(value).some(key => key !== ignoredSymbol)) throw invalid();
+        const result: Record<string, unknown> = {};
+        const keys = Object.getOwnPropertyNames(value);
+        // Only the host can register its own permanent, non-JSON compatibility properties.
+        const omitted = internalAccessors?.get(value);
+        charge(2 + Math.max(0, keys.length - (omitted?.length ?? 0) - 1));
+        for (const key of keys) {
+            const descriptor = Object.getOwnPropertyDescriptor(value, key)!;
+            if (omitted?.includes(key) && descriptor.get && !descriptor.enumerable && !descriptor.configurable) continue;
+            if (!Object.hasOwn(descriptor, 'value') || !descriptor.enumerable) throw invalid();
+            text(key); charge(1);
+            Object.defineProperty(result, key, { value: copy(descriptor.value, depth + 1), enumerable: true, writable: true, configurable: true });
+        }
+        return result;
+    };
+    return copy(input, 0);
+}
+
+const chatIdFields = new Set(['chatId', 'newChatId', 'groupChatId', 'selection.chatId']);
+const safeIdPattern = /^[\p{L}\p{N}\p{M}_\- .()]+$/u;
+// ST embeds humanizedDateTime() and literal checkpoint markers in chat filenames.
+const chatIdPattern = /^(?:[\p{L}\p{N}\p{M}_\- .()]|(?<=Checkpoint |Branch )#|(?<=\d{4}-\d{2}-\d{2})@(?=\d{2}h\d{2}m\d{2}s\d{3}ms))+$/u;
+
 /**
  * Validates that an identifier only contains safe path characters.
  * @param {unknown} value Identifier
@@ -149,10 +210,16 @@ export function requireObject(value: unknown, name: string): Record<string, unkn
  * @returns {string} Identifier
  */
 export function requireSafeId(value: unknown, name: string): string {
-    if (typeof value !== 'string' || !value.trim() || Buffer.byteLength(value) > 240 || !/^[\p{L}\p{N}\p{M}_\- .()]+$/u.test(value) || value.includes('..') || value.startsWith('/') || value.startsWith('\\')) {
+    const pattern = chatIdFields.has(name) ? chatIdPattern : safeIdPattern;
+    if (typeof value !== 'string' || !value.trim() || Buffer.byteLength(value) > 240 || !pattern.test(value) || value.includes('..')) {
         throw new ApiError(400, 'validation', `${name} is not a valid identifier.`);
     }
     return value;
+}
+
+export function requirePresetName(name: unknown): string {
+    if (typeof name !== 'string' || !name.trim() || name !== name.trim() || Buffer.byteLength(name) > 200 || /[\\/:*?"<>|\x00-\x1f]/.test(name) || name.includes('..') || name.endsWith('.')) throw new ApiError(400, 'validation', 'Preset name is invalid.');
+    return name;
 }
 
 /**
