@@ -40,7 +40,7 @@ function fixture({ enabled = true, commands = {}, replies = [], onEmit, onReques
         }
         if (operation === 'slash.ack') return { acknowledged: true, revision: Number.isSafeInteger(args.revision) ? args.revision + 1 : 1 };
         if (operation === 'slash.control') return { sequence: args.sequence, paused: args.action === 'pause' };
-        if (operation === 'presets.mutate' || operation === 'reasoning.mutate' || operation === 'tokenizer.select' || operation === 'messages.system' || operation === 'messages.truncate' || operation === 'messages.sender' || operation === 'messages.visibility' || operation === 'groups.member' || operation === 'media.navigate' || operation === 'media.display' || operation === 'messages.file.delete' || operation === 'messages.media.unlink') return { state: 'pending' };
+        if (operation === 'presets.mutate' || operation === 'reasoning.mutate' || operation === 'tokenizer.select' || operation === 'messages.system' || operation === 'messages.truncate' || operation === 'messages.sender' || operation === 'messages.visibility' || operation === 'groups.member' || operation === 'media.navigate' || operation === 'media.display' || operation === 'media.caption' || operation === 'messages.file.delete' || operation === 'messages.media.unlink') return { state: 'pending' };
         if (operation === 'chats.rename') return { state: 'pending' };
         if (operation === 'slash.poll') return replies.shift() ?? { state: 'pending' };
     });
@@ -712,6 +712,34 @@ describe('source media display transport', () => {
     test.each([[-1, 'list'], [0.5, 'gallery'], [0, 'grid'], ['0', 'list']])('rejects invalid display inputs %s/%s without admission', async (messageId, display) => {
         const f = fixture();
         await expect(f.bridge.setMediaDisplay(messageId, display)).rejects.toThrow('Media display requires');
+        expect(f.calls).toEqual([]);
+    });
+});
+describe('source image caption transport', () => {
+    test('captures exact caption text once and retires after publication', async () => {
+        const caption = 'Literal <b>{{macro}}</b> 第二张';
+        const f = fixture({ replies: [{ state: 'done', result: caption, requiresReview: true }] });
+        await expect(f.bridge.setMediaCaption(3, 1, caption)).resolves.toBe(caption);
+        expect(callsOf(f, 'media.caption')).toEqual([{ operation: 'media.caption', args: { invocationId: expect.any(String), messageId: 3, mediaIndex: 1, caption } }]);
+        await expect(f.bridge.setMediaCaption(3, 1, caption)).rejects.toThrow('disposed');
+    });
+    test('retires after a mismatching caption receipt and never retries', async () => {
+        const f = fixture({ replies: [{ state: 'done', result: 'Other caption' }] });
+        await expect(f.bridge.setMediaCaption(0, 0, 'Requested')).rejects.toThrow('verified caption receipt');
+        await expect(f.bridge.setMediaCaption(0, 0, 'Requested')).rejects.toThrow('disposed');
+        expect(callsOf(f, 'media.caption')).toHaveLength(1);
+    });
+    test('never replays lost caption admissions', async () => {
+        const f = fixture({ onRequest: operation => { if (operation === 'media.caption') throw Error('lost response'); } });
+        await expect(f.bridge.setMediaCaption(0, 0, 'Draft')).rejects.toThrow(/uncertain.*lost response/);
+        await expect(f.bridge.setMediaCaption(0, 0, 'Draft')).rejects.toThrow('disposed');
+        expect(callsOf(f, 'media.caption')).toHaveLength(1);
+    });
+    test.each([
+        [-1, 0, 'x'], [0.5, 0, 'x'], [0, -1, 'x'], [0, 0.5, 'x'], [0, 0, null], [0, 0, undefined], [0, 0, 7], [0, 0, ['x']], [0, 0, 'x'.repeat(4097)],
+    ])('rejects invalid caption inputs %p/%p/%p without admission', async (messageId, mediaIndex, caption) => {
+        const f = fixture();
+        await expect(f.bridge.setMediaCaption(messageId, mediaIndex, caption)).rejects.toThrow('Media caption requires');
         expect(f.calls).toEqual([]);
     });
 });

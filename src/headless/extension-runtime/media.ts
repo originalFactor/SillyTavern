@@ -22,10 +22,11 @@ export function installExtensionMedia(
         utils: { humanFileSize?(size: unknown): string; getSanitizedFilename?(name: unknown): Promise<string>; download?(content: BlobPart, fileName: string, contentType: string): void };
         downloadsEnabled?: boolean;
         popup?: {
-            POPUP_TYPE: { DISPLAY: number; TEXT: number; CONFIRM: number };
+            POPUP_TYPE: { DISPLAY: number; TEXT: number; CONFIRM: number; INPUT: number };
             POPUP_RESULT: { AFFIRMATIVE: number; CUSTOM1: number; CANCELLED: number };
-            Popup: new (content: HTMLElement, type: number, value: string, options: object) => {
+            Popup: new (content: HTMLElement | string, type: number, value: string, options: object) => {
                 dlg: HTMLDialogElement;
+                value?: unknown;
                 show(): Promise<unknown>;
                 completeCancelled(): Promise<unknown>;
             };
@@ -39,6 +40,7 @@ export function installExtensionMedia(
         liveChatEnabled?: boolean;
         filesEnabled?: boolean;
         unlinkMessageMedia?(messageId: number, mediaIndex: number, all: boolean, onContinued?: (result: { remaining: number }) => unknown | Promise<unknown>): Promise<{ remaining: number }>;
+        setMediaCaption?(messageId: number, mediaIndex: number, caption: string): Promise<string>;
         fileAttachments?: { deleteMediaFromServer(url: string, silent?: boolean): Promise<boolean> };
         removeMessageFile?(messageId: number, fileIndex: number, onContinued?: (result: { remaining: number; deleted: boolean; url: string }) => unknown | Promise<unknown>): Promise<{ remaining: number; deleted: boolean; url: string }>;
         getChatElement(): HTMLElement | null;
@@ -52,6 +54,7 @@ export function installExtensionMedia(
         emit(message: Message, element: HTMLElement, direction: 'left' | 'right'): Promise<unknown>;
         save(message: Message, element: HTMLElement, direction: 'left' | 'right'): Promise<string>;
         display?(element: HTMLElement, display: 'list' | 'gallery'): Promise<string>;
+        caption?(messageId: number, mediaIndex: number, caption: string): Promise<string>;
         removeFile?(candidate: Message, fileIndex: number, isCurrent: () => boolean, onContinued: (result: { remaining: number; deleted: boolean; url: string }) => unknown | Promise<unknown>): Promise<{ remaining: number; deleted: boolean; url: string }>;
         unlinkMedia?(mediaIndex: number, all: boolean, deleteFiles: boolean, isCurrent: () => boolean, onContinued: (candidate: Message, result: { remaining: number }) => unknown | Promise<unknown>): Promise<{ remaining: number }>;
     };
@@ -59,6 +62,7 @@ export function installExtensionMedia(
     type Row = { element: HTMLElement; wasConnected: boolean; latest?: Render; visible?: Render };
     type Render = {
         row: Row;
+        messageId: number;
         wrapper: HTMLElement;
         blocks: Block[];
         work: Set<() => void>;
@@ -563,6 +567,61 @@ export function installExtensionMedia(
     }
 
 
+    function bindImageCaption(render: Render, container: HTMLElement, source: HTMLImageElement, attachment: Attachment, index: number, message: Message, navigation?: Navigation) {
+        const captionButton = container.querySelector<HTMLElement>('.mes_img_caption');
+        const caption = navigation?.caption;
+        if (!captionButton || !caption || typeof host.setMediaCaption !== 'function') return;
+        captionButton.removeAttribute('aria-disabled');
+        captionButton.hidden = false;
+        captionButton.setAttribute('role', 'button');
+        captionButton.tabIndex = 0;
+        const open = async () => {
+            if (!current(render) || render.row.latest !== render || render.row.visible !== render || !render.wrapper.contains(captionButton)) return;
+            if (host.popup === undefined) { host.diagnostic(Error('Media caption requires the source input popup.')); return; }
+            const initial = String(attachment.title ?? source.title ?? '');
+            const popupApi = host.popup;
+            const popup = new popupApi.Popup('', popupApi.POPUP_TYPE.INPUT, initial, { okButton: 'Save', cancelButton: 'Cancel' });
+            let confirmation: unknown;
+            try { confirmation = await popup.show(); }
+            catch (error) { host.diagnostic(error); return; }
+            // Source Popup INPUT resolves with the submitted text (or null/false on cancel).
+            const submitted = confirmation;
+            if (submitted === null || submitted === undefined || submitted === false) return;
+            const draft = typeof submitted === 'string' ? submitted : String(submitted);
+            if (!current(render) || render.row.latest !== render || render.row.visible !== render || !render.wrapper.contains(captionButton) || host.isManagedBrowserActive?.() === false) return;
+            const mutation = render.mutation ??= { pending: false, uncertain: false, buttons: new Set() };
+            if (mutation.pending || mutation.uncertain) return;
+            mutation.pending = true;
+            const release = (uncertain: boolean) => {
+                mutation.pending = false;
+                if (current(render) && render.row.latest === render && render.row.visible === render) {
+                    captionButton.removeAttribute('aria-busy');
+                    captionButton.setAttribute('aria-disabled', String(uncertain));
+                    if (uncertain) mutation.uncertain = true;
+                }
+            };
+            captionButton.setAttribute('aria-busy', 'true');
+            if (draft === initial) { release(false); return; }
+            let receipt: string;
+            try { receipt = await caption(render.messageId, index, draft); }
+            catch (error) { if (current(render)) host.diagnostic(error); release(false); return; }
+            if (receipt !== draft) { if (current(render)) host.diagnostic(Error('Media caption has no verified caption receipt. Inspect saved state; do not replay it.')); release(true); return; }
+            // Apply the verified receipt to the live attachment and source media title.
+            attachment.title = receipt;
+            source.title = receipt;
+            release(false);
+            // The host may have retired the realm after a real save; only redraw while active.
+            if (current(render) && render.row.latest === render && render.row.visible === render) {
+                try { appendToRow(message, render.row.element, 'keep', navigation); } catch (error) { host.diagnostic(error); }
+            }
+        };
+        listen(render.controls, captionButton, 'click', event => { event.stopPropagation(); void open().catch(host.diagnostic); });
+        listen(render.controls, captionButton, 'keydown', event => {
+            const key = (event as KeyboardEvent).key;
+            if (key === 'Enter' || key === ' ') { event.preventDefault(); event.stopPropagation(); void open().catch(host.diagnostic); }
+        });
+    }
+
     function bindExpansion(render: Render, container: HTMLElement, source: HTMLImageElement | HTMLMediaElement) {
         if (!host.popup) return;
         const popupApi = host.popup;
@@ -727,7 +786,10 @@ export function installExtensionMedia(
         const media = container.querySelector<HTMLImageElement | HTMLMediaElement>('img, video, audio')!;
         media.title = String(attachment.title || title || '');
         if (type === 'audio') bindAudio(render, container, media as HTMLAudioElement, attachment.url);
-        else bindExpansion(render, container, media);
+        else {
+            bindExpansion(render, container, media);
+            if (type === 'image') bindImageCaption(render, container, media as HTMLImageElement, attachment, index, message, navigation);
+        }
 
         if (gallery) {
             container.classList.add('img_swipes');
@@ -837,6 +899,7 @@ export function installExtensionMedia(
         };
 
         const previous = rows.get(element);
+        const messageId = Number(element.getAttribute('mesid'));
         if (!media.length || !wrapper) {
             if (previous) forget(previous);
         } else if (previous?.latest) {
@@ -858,7 +921,7 @@ export function installExtensionMedia(
         let render: Render | undefined;
         if (renderWrapper) {
             const row = rows.get(element) ?? { element, wasConnected: element.isConnected };
-            render = { row, wrapper: renderWrapper, blocks: [], work: new Set(), controls: new Set(), expansions: new Set(), published: false };
+            render = { row, messageId: Number.isSafeInteger(messageId) && messageId >= 0 ? messageId : -1, wrapper: renderWrapper, blocks: [], work: new Set(), controls: new Set(), expansions: new Set(), published: false };
             rows.set(element, row);
             row.latest = render;
         }

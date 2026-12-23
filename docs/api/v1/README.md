@@ -1437,6 +1437,13 @@ the selected media index. Changed rows require fresh review under the same
 durable receipt and transcript fences. Gallery arrows ignore media carrying
 the source `fa-fade` animation marker.
 
+Image caption editing persists only the selected raw media entry's `title`
+through the data-approved `media.caption` bridge
+(`{invocationId,messageId,mediaIndex,caption}`); caption text is stored verbatim
+with no HTML or macro evaluation and no provider call. Real changes return
+`requiresReview:true` and destroy the old realm. The pinned package defines no
+callable image-generation API, so no media generation operation exists.
+
 Source `chats.deleteMediaFromServer(url, silent=false)` deletes only owned
 `user/images` files through `media.delete({url})`. It requires both `data` and
 independent `files` approval; that default-off grant now explicitly includes

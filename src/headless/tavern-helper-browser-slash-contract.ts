@@ -130,6 +130,8 @@ export type BrowserTagImport = { invocationId: string; name?: string; mode?: str
 export type BrowserMediaNavigation = { invocationId: string; messageId: number; direction: 'left' | 'right'; message: Record<string, unknown> };
 /** Display preference only; the native publisher retains every other selected-row field. */
 export type BrowserMediaDisplay = { invocationId: string; messageId: number; display: 'gallery' | 'list' };
+/** Source image caption only; the native publisher retains every other selected-row field. */
+export type BrowserMediaCaption = { invocationId: string; messageId: number; mediaIndex: number; caption: string };
 /** Source-resolved canonical ids; native publication changes only their visibility flag. */
 export type BrowserMessageVisibility = { invocationId: string; messageIds: number[]; hidden: boolean };
 export type BrowserSenderMutation = { invocationId: string; index: number; field: 'role' | 'name'; value: string };
@@ -189,6 +191,7 @@ export const BROWSER_SLASH_OPERATIONS: Record<string, true> = {
     'tags.import': true,
     'media.navigate': true,
     'media.display': true,
+    'media.caption': true,
     'messages.visibility': true,
     'messages.sender': true,
     'messages.truncate': true,

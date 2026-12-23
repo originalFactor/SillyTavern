@@ -27,7 +27,7 @@ import type { NativeHelperHost } from './tavern-helper-host-types.js';
 import { TavernHelperPresetControls } from './tavern-helper-preset-controls.js';
 import type { HelperSelection } from './tavern-helper-runtime-types.js';
 import { prepareCharacterRename, renameHistory } from './slash-character-rename.js';
-import { type TemporaryChat, prepareSourceChatRename, prepareSourceChatTransition, truncateBrowserChat, publishNativeBrowserMediaDisplay, publishNativeBrowserMediaNavigation, publishNativeBrowserMessageFileRemoval, publishNativeBrowserMessageMediaUnlink, publishNativeBrowserMessageVisibility, renameNativeChatMessageSender, rerollNativeChatPick, setNativeChatMessageRole, sendNativeSlashMessage, sendNativeSystemMessage, setNativeNarratorName, setNativeSlashReasoning, type NativeBrowserMessageFilePublication, type NativeBrowserMessageMediaPublication } from './tavern-helper-chat-api.js';
+import { type TemporaryChat, prepareSourceChatRename, prepareSourceChatTransition, truncateBrowserChat, publishNativeBrowserMediaCaption, publishNativeBrowserMediaDisplay, publishNativeBrowserMediaNavigation, publishNativeBrowserMessageFileRemoval, publishNativeBrowserMessageMediaUnlink, publishNativeBrowserMessageVisibility, renameNativeChatMessageSender, rerollNativeChatPick, setNativeChatMessageRole, sendNativeSlashMessage, sendNativeSystemMessage, setNativeNarratorName, setNativeSlashReasoning, type NativeBrowserMessageFilePublication, type NativeBrowserMessageMediaPublication } from './tavern-helper-chat-api.js';
 import { selectNativeSlashReasoningTemplate } from './slash-reasoning.js';
 import { runNativeGroupMemberAction } from './slash-group-member.js';
 import { mutateNativeSlashTag } from './slash-tags.js';
@@ -37,7 +37,7 @@ import type { BrowserTagMutation } from './tavern-helper-browser-slash-contract.
 import { previewNativeTagImport, applyNativeTagImport } from './slash-tag-import.js';
 import type { BrowserTagImport } from './tavern-helper-browser-slash-contract.js';
 import { assertCharacterIdle, assertChatIdle } from './generation-store.js';
-import { BROWSER_SLASH_MARKER as MARKER, BROWSER_SLASH_OPERATIONS, type BrowserSlashValue as Value, type BrowserSlashGraph as Graph, type BrowserSlashDiagnostic, type BrowserSlashScopeSnapshot, type BrowserSlashClosureSnapshot, type BrowserSlashStart, type BrowserSlashCommandSnapshot, type BrowserPresetMutation, type BrowserReasoningMutation, type BrowserSystemMessage, type BrowserNarratorMessage, type BrowserCommentMessage, type BrowserManualMessage, type BrowserNarratorName, type BrowserGroupMemberMutation, type BrowserMediaNavigation, type BrowserMediaDisplay, type BrowserMessageVisibility, type BrowserSenderChange, type BrowserSenderMutation, type BrowserMessageFileRemoval, type BrowserMessageMediaUnlink } from './tavern-helper-browser-slash-contract.js';
+import { BROWSER_SLASH_MARKER as MARKER, BROWSER_SLASH_OPERATIONS, type BrowserSlashValue as Value, type BrowserSlashGraph as Graph, type BrowserSlashDiagnostic, type BrowserSlashScopeSnapshot, type BrowserSlashClosureSnapshot, type BrowserSlashStart, type BrowserSlashCommandSnapshot, type BrowserPresetMutation, type BrowserReasoningMutation, type BrowserSystemMessage, type BrowserNarratorMessage, type BrowserCommentMessage, type BrowserManualMessage, type BrowserNarratorName, type BrowserGroupMemberMutation, type BrowserMediaNavigation, type BrowserMediaDisplay, type BrowserMediaCaption, type BrowserMessageVisibility, type BrowserSenderChange, type BrowserSenderMutation, type BrowserMessageFileRemoval, type BrowserMessageMediaUnlink } from './tavern-helper-browser-slash-contract.js';
 
 export { BROWSER_SLASH_OPERATIONS };
 export const MAX_BROWSER_SLASH_ACTIVE = 4;
@@ -371,6 +371,7 @@ const invocationArguments = {
     'tags.import': tagImportArguments,
     'media.navigate': mediaNavigationArguments,
     'media.display': mediaDisplayArguments,
+    'media.caption': mediaCaptionArguments,
     'messages.visibility': messageVisibilityArguments,
     'messages.truncate': (raw: Record<string, unknown>) => {
         keys(raw, ['invocationId', 'index', 'length']);
@@ -445,6 +446,14 @@ function mediaDisplayArguments(raw: Record<string, unknown>): BrowserMediaDispla
     if (!Number.isSafeInteger(raw.messageId) || (raw.messageId as number) < 0) throw invalid('Media messageId must be a nonnegative safe integer.');
     if (raw.display !== 'gallery' && raw.display !== 'list') throw invalid('Media display must be gallery or list.');
     return raw as BrowserMediaDisplay;
+}
+function mediaCaptionArguments(raw: Record<string, unknown>): BrowserMediaCaption {
+    keys(raw, ['invocationId', 'messageId', 'mediaIndex', 'caption']);
+    if (typeof raw.invocationId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(raw.invocationId)) throw invalid('Media caption invocationId must be a UUID.');
+    if (!Number.isSafeInteger(raw.messageId) || (raw.messageId as number) < 0) throw invalid('Media caption messageId must be a nonnegative safe integer.');
+    if (!Number.isSafeInteger(raw.mediaIndex) || (raw.mediaIndex as number) < 0) throw invalid('Media caption mediaIndex must be a nonnegative safe integer.');
+    if (typeof raw.caption !== 'string' || Buffer.byteLength(raw.caption, 'utf8') > 4096) throw invalid('Media caption must be bounded UTF-8 text.');
+    return raw as BrowserMediaCaption;
 }
 function messageVisibilityArguments(raw: Record<string, unknown>): BrowserMessageVisibility {
     keys(raw, ['invocationId', 'messageIds', 'hidden']);
@@ -1917,6 +1926,10 @@ export function createBrowserSlashService(options: BrowserSlashOptions): Browser
             if (operation === 'media.display') {
                 const snapshot = JSON.parse(encoded) as BrowserMediaDisplay;
                 return publishNativeBrowserMediaDisplay(host(current, true), snapshot.messageId, snapshot.display);
+            }
+            if (operation === 'media.caption') {
+                const snapshot = JSON.parse(encoded) as BrowserMediaCaption;
+                return publishNativeBrowserMediaCaption(host(current, true), snapshot.messageId, snapshot.mediaIndex, snapshot.caption);
             }
             if (operation === 'media.navigate') {
                 const snapshot = JSON.parse(encoded) as BrowserMediaNavigation;

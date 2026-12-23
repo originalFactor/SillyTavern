@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { ApiError } from './contract.js';
 import { readSettings, writeSettings } from './session.js';
+import { applyPromptManagerOperations, type PromptDocument } from './prompt-editor.js';
 
 export const PROMPT_MARKERS = new Set(['worldInfoBefore', 'worldInfoAfter', 'charDescription', 'charPersonality', 'scenario', 'personaDescription', 'dialogueExamples', 'chatHistory']);
 const ROLES = ['system', 'user', 'assistant'];
@@ -87,4 +88,14 @@ export function savePromptManager(session: any, body: any) {
     oai.prompt_order = [...orders.filter((item: any) => String(item.character_id) !== '100001'), { ...(activePromptOrder(oai) ?? {}), character_id: 100001, order: config.order }];
     writeSettings(session.directories, settings);
     return document(settings);
+}
+
+/** Revision-checked Prompt Manager edit: apply bounded operations to the effective document and save. */
+export function editPromptManager(session: any, body: any) {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw new ApiError(400, 'validation', 'Prompt editor request must be an object.');
+    if (Object.keys(body).some(key => key !== 'expectedRevision' && key !== 'operations')) throw new ApiError(400, 'validation', 'Prompt editor request accepts only expectedRevision and operations.');
+    const current = document(readSettings(session.directories));
+    if (typeof body.expectedRevision !== 'string' || body.expectedRevision !== current.revision) throw new ApiError(409, 'conflict', 'Prompt configuration changed. Reload before saving.');
+    const config = applyPromptManagerOperations(current as unknown as PromptDocument, body.operations);
+    return savePromptManager(session, { expectedRevision: current.revision, prompts: config.prompts, order: config.order });
 }

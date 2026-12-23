@@ -64,6 +64,7 @@ import { removeGroupGenerationBatch } from './group-activation.js';
 
 const EXTENSION_ID = 'local/JS-Slash-Runner';
 const BRIDGE_VERSION = 'browser-v211';
+const BRIDGE_VERSION = 'browser-v213';
 const AVAILABLE_CAPABILITIES: Record<string, true> = { dom: true, network: true, data: true, audio: true, generation: true, send: true, 'live-chat': true, 'persona-auto': true, files: true, downloads: true };
 const READ_OPERATIONS = new Set([
     'provider.status', 'chat.snapshot', 'characters.snapshot', 'characters.refresh', 'characters.refreshOne', 'groups.snapshot', 'enums.snapshot', 'script.cleanupSettings',

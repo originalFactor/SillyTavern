@@ -29,7 +29,7 @@ beforeAll(async () => {
     fs.mkdirSync(session.directories.worlds);
     writeSettings(session.directories, { main_api: 'openai', username: 'Reader', oai_settings: oai(), extension_settings: {}, power_user: { persona_description: '' } });
     const app = express();
-    app.use(express.json());
+    app.use(express.json({ limit: "1mb" }));
     app.use((req, _res, next) => { req.user = { directories: session.directories }; next(); });
     app.use('/api/v1', router);
     server = await new Promise(resolve => { const value = app.listen(0, '127.0.0.1', () => resolve(value)); });
@@ -137,6 +137,123 @@ describe('revision-checked native configuration', () => {
     ])('rejects malformed native edits without changing disk', async invalid => {
         const before = await read();
         expect((await save({ ...invalid, expectedRevision: before.revision })).status).toBe(400);
+        expect((await read()).revision).toBe(before.revision);
+    });
+});
+
+describe('revision-checked prompt editor operations', () => {
+    const operations = body => fetch(base + '/operations', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+        .then(async response => ({ status: response.status, body: await response.json() }));
+    const restore = () => {
+        const settings = readSettings(session.directories);
+        settings.oai_settings.prompts = structuredClone(prompts);
+        settings.oai_settings.prompt_order = [{ character_id: 100001, order: structuredClone(order) }];
+        writeSettings(session.directories, settings);
+    };
+    test('edits prompt text by identifier while preserving opaque fields and unrelated settings', async () => {
+        restore();
+        const before = await read(), settings = readSettings(session.directories);
+        settings.oai_settings.openai_model = 'editor-kept-model';
+        settings.oai_settings.prompt_order.push({ character_id: 'character-1', order: [] });
+        writeSettings(session.directories, settings);
+        const result = await operations({ expectedRevision: before.revision, operations: [{ op: 'edit', identifier: 'main', content: 'Edited {{CHAR}}' }] });
+        expect(result.status).toBe(200);
+        const edited = result.body.prompts.find(prompt => prompt.identifier === 'main');
+        expect(edited.content).toBe('Edited {{CHAR}}');
+        expect(edited.vendor).toEqual({ keep: true });
+        expect(result.body.order).toEqual(before.order);
+        expect(result.body.revision).not.toBe(before.revision);
+        const saved = readSettings(session.directories);
+        expect(saved.oai_settings.openai_model).toBe('editor-kept-model');
+        expect(saved.oai_settings.prompt_order.some(item => item.character_id === 'character-1')).toBe(true);
+        expect((await operations({ expectedRevision: before.revision, operations: [{ op: 'edit', identifier: 'main', content: 'Stale' }] })).status).toBe(409);
+        expect((await read()).prompts.find(prompt => prompt.identifier === 'main').content).toBe('Edited {{CHAR}}');
+    });
+    test('adds, reorders, toggles and removes prompts through validated operations', async () => {
+        restore();
+        const before = await read();
+        const added = await operations({ expectedRevision: before.revision, operations: [
+            { op: 'add', identifier: 'extra', name: 'Extra', content: 'Extra prompt', role: 'user', position: 'in_chat', depth: 2, order: 50, insertion_index: 1 },
+        ] });
+        expect(added.status).toBe(200);
+        expect(added.body.prompts.find(prompt => prompt.identifier === 'extra')).toMatchObject({ name: 'Extra', content: 'Extra prompt', role: 'user', injection_position: 1, injection_depth: 2, injection_order: 50 });
+        expect(added.body.order[1]).toEqual({ identifier: 'extra', enabled: true });
+        const reordered = await operations({ expectedRevision: added.body.revision, operations: [
+            { op: 'reorder', identifier: 'extra', index: added.body.order.length - 1 },
+            { op: 'toggle', identifier: 'main', enabled: false },
+        ] });
+        expect(reordered.status).toBe(200);
+        expect(reordered.body.order.at(-1)).toEqual({ identifier: 'extra', enabled: true });
+        expect(reordered.body.order.find(entry => entry.identifier === 'main')).toEqual({ identifier: 'main', enabled: false });
+        const removed = await operations({ expectedRevision: reordered.body.revision, operations: [{ op: 'remove', identifier: 'extra' }] });
+        expect(removed.status).toBe(200);
+        expect(removed.body.prompts.some(prompt => prompt.identifier === 'extra')).toBe(false);
+        expect(removed.body.order.some(entry => entry.identifier === 'extra')).toBe(false);
+        expect(removed.body.order.find(entry => entry.identifier === 'main').enabled).toBe(false);
+    });
+    test('auto-generates identifiers for unnamed new prompts and rejects duplicate identifiers', async () => {
+        restore();
+        const before = await read();
+        const added = await operations({ expectedRevision: before.revision, operations: [{ op: 'add', name: 'Generated' }] });
+        expect(added.status).toBe(200);
+        const generated = added.body.prompts.find(prompt => prompt.name === 'Generated');
+        expect(generated.identifier).toMatch(/^prompt-[0-9a-f-]{36}$/);
+        expect(added.body.order.at(-1).identifier).toBe(generated.identifier);
+        expect((await operations({ expectedRevision: added.body.revision, operations: [{ op: 'add', identifier: generated.identifier, name: 'Duplicate' }] })).status).toBe(409);
+    });
+    test.each([
+        ['empty operations', []], ['too many operations', Array.from({ length: 257 }, () => ({ op: 'toggle', identifier: 'main', enabled: true }))],
+        ['unknown op', [{ op: 'rename' }]], ['unknown field', [{ op: 'toggle', identifier: 'main', enabled: true, extra: 1 }]],
+        ['missing identifier', [{ op: 'toggle', enabled: true }]], ['bad identifier', [{ op: 'toggle', identifier: 'bad id', enabled: true }]],
+        ['unknown target', [{ op: 'edit', identifier: 'missing', content: 'x' }]], ['bad role', [{ op: 'edit', identifier: 'main', role: 'tool' }]],
+        ['bad content type', [{ op: 'edit', identifier: 'main', content: 7 }]], ['oversized content', [{ op: 'edit', identifier: 'main', content: 'x'.repeat(131073) }]],
+        ['bad enabled', [{ op: 'toggle', identifier: 'main', enabled: 'yes' }]], ['bad depth', [{ op: 'edit', identifier: 'main', injection_depth: -1 }]],
+        ['bad position', [{ op: 'edit', identifier: 'main', injection_position: 2 }]], ['depth on history', [{ op: 'edit', identifier: 'chatHistory', injection_position: 1 }]],
+        ['bad trigger', [{ op: 'edit', identifier: 'main', injection_trigger: ['never'] }]], ['marker removal', [{ op: 'remove', identifier: 'chatHistory' }]],
+        ['reorder out of range', [{ op: 'reorder', identifier: 'main', index: 99 }]], ['remove missing', [{ op: 'remove', identifier: 'missing' }]],
+        ['add without name', [{ op: 'add' }]], ['add duplicate name not relevant', [{ op: 'add', name: 'X', role: 'tool' }]],
+        ['add missing insertion', [{ op: 'add', name: 'X', insertion_index: 99 }]], ['add duplicate identifier against itself', [{ op: 'add', identifier: 'main', name: 'X' }]],
+    ])('rejects invalid editor operations (%s) without changing disk', async (_label, list) => {
+        restore();
+        const before = await read();
+        const result = await operations({ expectedRevision: before.revision, operations: list });
+        expect([400, 409]).toContain(result.status);
+        expect((await read()).revision).toBe(before.revision);
+    });
+    test('rejects stale revisions and malformed request bodies without writing', async () => {
+        restore();
+        const before = await read();
+        expect((await operations({ expectedRevision: 'stale', operations: [{ op: 'toggle', identifier: 'main', enabled: false }] })).status).toBe(409);
+        expect((await operations({ expectedRevision: before.revision, operations: [{ op: 'toggle', identifier: 'main', enabled: false }], extra: true })).status).toBe(400);
+        expect((await operations({ expectedRevision: before.revision })).status).toBe(400);
+        expect((await operations({ expectedRevision: before.revision, operations: 'invalid' })).status).toBe(400);
+        expect((await read()).revision).toBe(before.revision);
+    });
+    test('edit preserves opaque prompt fields and removed prompts drop cleanly', async () => {
+        restore();
+        const before = await read();
+        expect(before.prompts.find(prompt => prompt.identifier === 'main').vendor).toEqual({ keep: true });
+        const result = await operations({ expectedRevision: before.revision, operations: [{ op: 'edit', identifier: 'custom', content: 'Edited custom', role: 'assistant' }] });
+        expect(result.status).toBe(200);
+        expect(result.body.prompts.find(prompt => prompt.identifier === 'custom')).toMatchObject({ content: 'Edited custom', role: 'assistant', system_prompt: false });
+        expect(result.body.prompts.find(prompt => prompt.identifier === 'main').vendor).toEqual({ keep: true });
+    });
+});
+
+describe('prompt editor body and size validation', () => {
+    test('oversized prompt content and unknown body fields are rejected with validation errors', async () => {
+        const settings = readSettings(session.directories).oai_settings;
+        settings.prompts = structuredClone(prompts);
+        settings.prompt_order = [{ character_id: 100001, order: structuredClone(order) }];
+        writeSettings(session.directories, settings);
+        const before = await read();
+        const headers = { 'Content-Type': 'application/json' };
+        const oversized = await fetch(base + '/operations', { method: 'POST', headers, body: JSON.stringify({ expectedRevision: before.revision, operations: [{ op: 'edit', identifier: 'main', content: 'x'.repeat(131073) }] }) });
+        expect(oversized.status).toBe(400);
+        const unknown = await fetch(base + '/operations', { method: 'POST', headers, body: JSON.stringify({ expectedRevision: before.revision, operations: [{ op: 'toggle', identifier: 'main', enabled: false }], extra: true }) });
+        expect(unknown.status).toBe(400);
+        const missing = await fetch(base + '/operations', { method: 'POST', headers, body: JSON.stringify({ expectedRevision: before.revision }) });
+        expect(missing.status).toBe(400);
         expect((await read()).revision).toBe(before.revision);
     });
 });

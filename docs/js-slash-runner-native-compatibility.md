@@ -4599,8 +4599,10 @@ retain ownership, generation/admission, transcript-CAS and group/shared/headerle
 fences. Row replacement, redraw, disposal and concurrent changes fence stale work;
 failed/uncertain durable invocations never replay automatically. A changed row
 destroys its old realm and needs fresh source inspection/approval before the saved
-selection is displayed again. This does not implement general attachment mutation,
-captioning or SD generation, and does not change the full feature flags.
+selection is displayed again. This does not implement general attachment mutation
+or SD generation, and does not change the full feature flags. Image captioning is
+provided separately by `.mes_img_caption`/`media.caption` (local title editing
+only; the pinned package defines no callable caption provider or SD generation API).
 Source image/video `fa-fade` animation state blocks arrows before the hook or save.
 
 Source `.mes_media_list` (**Show gallery**) and `.mes_media_gallery` (**Show list**)
@@ -4614,9 +4616,16 @@ fences as navigation. A changed row returns `requiresReview:true` and destroys
 the old realm; explicit fresh inspection/approval renders the saved list/gallery.
 Unchanged rows may be no-op receipts without retirement. Actual installed-Helper
 Chrome coverage exercises list to gallery to list, one publication per direction,
-fresh approvals and real layout counts. General attachment upload/link/delete,
-captioning, SD generation and uninterrupted post-save redraw remain gaps; full
-compatibility flags remain false.
+fresh approvals and real layout counts. `.mes_img_caption` now edits only the
+selected raw media entry's `title` through data-approved `media.caption`: bounded
+UTF-8 text stored verbatim with no HTML or macro evaluation, all other media
+entries/message/header/opaque fields preserved, no-op receipts without retirement,
+real changes returning `requiresReview:true` and destroying the old realm. The
+control stays disabled unless the host provides the admitted callback. The pinned
+package defines no callable caption provider or SD generation API, so no
+`media.generate` operation exists. General attachment upload/link/delete,
+provider-backed captioning, SD generation and uninterrupted post-save redraw
+remain gaps; full compatibility flags remain false.
 
 The source `/scripts/chats.js` `getFileAttachment` export uses this same reader
 independently of the popup. Successful empty files return an empty string; failed
@@ -4793,8 +4802,8 @@ are ordered, not atomic: lost ownership, pending/uncertain outcomes and callback
 or render replacement stop later work without replay or rollback. Explicit v10
 data/files/live-chat approval is required for continuing controls and verified
 row-local KEEP redraw/reindex; default metadata publication requires new review.
-General attachment linking, captioning and arbitrary mutable chat saves remain
-incomplete.
+General attachment linking, provider-backed captioning and arbitrary mutable chat
+saves remain incomplete (local image title captioning uses `media.caption`).
 
 The approved browser's modern `setChatMessages`, `createChatMessages`,
 `deleteChatMessages` and `rotateChatMessages` now use four explicit native
@@ -5777,7 +5786,10 @@ and OpenAI managed `update-list-source` bind the exact inspected catalog, nullab
 target revision, active revision and applicable paired selections. A 128-row
 catalog can stage one new transient local row. Filtered OpenAI BEFORE retains
 the incoming object across admitted explicit callback saves; those saves alone
-can create named files. Pending writes are excluded, async failures are observed
+can create named files. The detached OpenAI preset view handed to BEFORE and
+returned by the list update is migrated once, so legacy image/video keys in a
+stored preset cannot re-enter live settings through callback overrides.
+Pending writes are excluded, async failures are observed
 and sanitized, and settings/partial effects require fresh review without replay.
 This does not claim full PresetManager or JS-Slash-Runner compatibility.
 
@@ -6089,6 +6101,22 @@ the original thrown value or rejection. Both record diagnostics; only the bound
 wrapper adds a script log and prefixes the title with the iframe name. The
 connected display gets literal text and script-local frames instead of browser
 HTML or a server stack. Notification failure cannot replace the exception.
+
+## Remaining closure checklist
+
+This subsection records the audited status of every currently open row against
+the pinned JS-Slash-Runner 4.12.2 package and the current adapter files.
+A row is `implemented` only with the listed test evidence; `explicit-unsupported`
+names the exact source absence or security boundary.
+
+| Row | Pinned source symbol(s) | Adapter file(s) | Status | Evidence |
+| --- | --- | --- | --- | --- |
+| Media caption editing | `src/function/chat_message.ts`, `displayed_message.ts`, `dist/index.js`: no caption API; only host `.mes_img_caption` control | `extension-runtime/media.ts` (`bindImageCaption`), `extension-runtime/script.ts` (`drawMedia` `caption` navigation, `createMedia` `setMediaCaption` passthrough), `extension-host.ts` (`setMediaCaption`), `tavern-helper-browser-slash.ts` (`media.caption`), `tavern-helper-chat-api.ts` (`publishNativeBrowserMediaCaption`), `tavern-helper-browser-slash-bootstrap.ts` (`setMediaCaption`) | implemented (data-approved local title write; `browser-v213`) | unit/HTTP: `tests/client-extension-media.test.js` caption controls; `tests/headless-tavern-helper-browser-slash-bootstrap.test.js` source image caption transport; `tests/api-v1-tavern-helper-browser.test.js` `media.caption` cases. Real Chrome + installed package (`JS_SLASH_RUNNER_DIR=data/default-user/extensions/JS-Slash-Runner`, headless Chrome on Windows): `tests/client-browser.test.js` "persists actual source image caption editing once per fresh browser review" exercises the `.mes_img_caption` button, popup input, `media.caption` receipt (`requiresReview:true`), realm stop and fresh approval rendering the saved title |
+| Provider captioning / SD image generation | no callable symbol in pinned `src/**` or `dist/index.js` | none | explicit-unsupported (no source API; no provider path invented) | no `media.generate` bridge operation; ledger notes below |
+| Source `PromptManager` / preset selectors | `src/function/preset.ts` (`PromptManager`, `PresetManager`, `updateOriginalPresetData`), `src/function/builtin.ts`; no pinned `PromptManager.js`/`preset-manager` source | `extension-runtime/presets.ts`, `extension-runtime/openai.ts`, `tavern-helper-browser-presets.ts`, `prompt-editor.ts` (`applyPromptManagerOperations`), `prompt-manager.ts` (`editPromptManager`), `presets.ts` (`editPresetPrompts`) | partially implemented: server-owned revision-checked edit/add/remove/reorder/toggle prompt operations on the active document (`POST /prompt-manager/operations`) and on the active `in_use`/named Chat Completion preset (`POST /presets/chat-completion/{name}/prompts`) through the existing write paths. Browser DOM editable Prompt Manager editor, remaining source selector UI and the pinned upstream extension settings/QuickReply DOM init have no callable source module in this checkout (source `PromptManager.js`/`preset-manager` absent; only host call sites); the read-only Prompt Manager refresh and source preset selector projection remain as recorded | `tests/api-v1-prompt-manager.test.js` (operations); `tests/api-v1-active-preset.test.js` (preset prompt editor operations); `tests/client-extension-openai.test.js`, `tests/client-extension-presets.test.js`, `tests/headless-tavern-helper-browser-presets.test.js` (read/refresh/selector) |
+| Source `ToolManager` lifecycle | `compat-source/upstream/scripts/openai.js` call sites (`registerFunctionTool`, `invokeFunctionTools`, `RECURSE_LIMIT`, `showToolCallError`); the pinned `tool-calling.js` implementation is absent | `tavern-helper-function-tools.ts` (`setRecurseLimit`/`resetRecurseLimit`, per-owner override), `extension-host.ts` (`ToolManager` setter, `functionToolErrorRecord`), `tavern-helper-native-tools.ts` (`ToolManager` setter, `toolErrorText`) | implemented on both facades: every symbol named by pinned call sites exists; `RECURSE_LIMIT` assignment is validated process-local state reset with the owner; plain `{cause,name,message}` and string errors render without dropping name/message. Source raw/quiet tool registration stays explicit-unsupported (no source-defined lease path; `source-function-tools.ts` excludes quiet/continue/impersonate), so `features.toolCalling` remains false | `tests/client-extension-function-tools.test.js` (setter validation/owner reset, plain error records), `tests/headless-tavern-helper-native-tools.test.js` (source capability matrix incl. 25 sources, native setter, plain error records), `tests/headless-tavern-helper-function-tools.test.js` |
+| Source send/live DOM streaming | `src/function/generate/generate.ts`, `src/slash_command/*` | `extension-runtime/script.ts`, `extension-websocket-contract.ts`, `tavern-helper-browser.ts` | open | native `/trigger` and managed browser sends retain durable admission |
+| Remaining provider/group boundaries | `src/function/generate/*` | `provider.ts`, `group-management.ts`, `tavern-helper-browser-generation.ts` | open where ledger rows name provider/group gaps | keep capability flags unchanged |
 
 ## Remaining contract gaps
 

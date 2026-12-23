@@ -209,6 +209,7 @@ export type BrowserSlashFacade = {
     mutateTokenizer(name: string, abortController?: unknown): Promise<string>;
     navigateMedia(messageId: number, message: Record<string, unknown>, direction: 'left' | 'right'): Promise<string>;
     setMediaDisplay(messageId: number, display: 'list' | 'gallery'): Promise<string>;
+    setMediaCaption(messageId: number, mediaIndex: number, caption: string): Promise<string>;
     setMessageVisibility(messageIds: readonly number[], hidden: boolean, onSaved?: (revision: string) => void, signal?: AbortSignal): Promise<string>;
     removeMessageFile(messageId: number, fileIndex: number, onContinued?: (result: BrowserMessageFileRemovalResult) => unknown | Promise<unknown>): Promise<BrowserMessageFileRemovalResult>;
     unlinkMessageMedia(messageId: number, mediaIndex: number, all: boolean, onContinued?: (result: BrowserMessageMediaUnlinkResult) => unknown | Promise<unknown>): Promise<BrowserMessageMediaUnlinkResult>;
@@ -1480,7 +1481,7 @@ export function installBrowserSlash(w: Pick<Window, 'crypto' | 'addEventListener
             return descriptor;
         });
     };
-    const executeManaged = async (operation: 'slash.start' | 'presets.mutate' | 'reasoning.mutate' | 'tokenizer.select' | 'chats.rename' | 'messages.system' | 'messages.narrator' | 'messages.comment' | 'messages.user' | 'messages.assistant' | 'messages.narrator-name' | 'messages.reroll-pick' | 'messages.truncate' | 'messages.sender' | 'messages.visibility' | 'groups.member' | 'tags.mutate' | 'tags.import' | 'media.navigate' | 'media.display' | 'messages.file.delete' | 'messages.media.unlink', input: Record<string, unknown>, options: Record<string, unknown> = {}, bindController?: (controller: BrowserSlashController) => void, nativeOnly = false): Promise<unknown> => {
+    const executeManaged = async (operation: 'slash.start' | 'presets.mutate' | 'reasoning.mutate' | 'tokenizer.select' | 'chats.rename' | 'messages.system' | 'messages.narrator' | 'messages.comment' | 'messages.user' | 'messages.assistant' | 'messages.narrator-name' | 'messages.reroll-pick' | 'messages.truncate' | 'messages.sender' | 'messages.visibility' | 'groups.member' | 'tags.mutate' | 'tags.import' | 'media.navigate' | 'media.display' | 'media.caption' | 'messages.file.delete' | 'messages.media.unlink', input: Record<string, unknown>, options: Record<string, unknown> = {}, bindController?: (controller: BrowserSlashController) => void, nativeOnly = false): Promise<unknown> => {
         assertEnabled();
         if (operation === 'slash.start') resultConstructor();
         if (active.size >= 8) throw new RangeError('Too many active managed browser Slash executions.');
@@ -2221,6 +2222,16 @@ export function installBrowserSlash(w: Pick<Window, 'crypto' | 'addEventListener
         }
         return result;
     };
+    const setMediaCaption = async (messageId: number, mediaIndex: number, caption: string): Promise<string> => {
+        assertEnabled();
+        if (!Number.isSafeInteger(messageId) || messageId < 0 || !Number.isSafeInteger(mediaIndex) || mediaIndex < 0 || typeof caption !== 'string' || new TextEncoder().encode(caption).length > 4096) throw new TypeError('Media caption requires nonnegative safe integer message and media indices and bounded UTF-8 text.');
+        const result = await executeManaged('media.caption', { messageId, mediaIndex, caption });
+        if (typeof result !== 'string' || result !== caption) {
+            dispose();
+            throw Error('Media caption has no verified caption receipt. Inspect saved state; do not replay it.');
+        }
+        return result;
+    };
     const removeMessageFile = async (messageId: number, fileIndex: number, onContinued?: (result: BrowserMessageFileRemovalResult) => unknown | Promise<unknown>): Promise<BrowserMessageFileRemovalResult> => {
         assertEnabled();
         if (!Number.isSafeInteger(messageId) || messageId < 0 || !Number.isSafeInteger(fileIndex) || fileIndex < 0) throw new TypeError('Message file removal requires nonnegative safe integer message and file indices.');
@@ -2271,5 +2282,5 @@ export function installBrowserSlash(w: Pick<Window, 'crypto' | 'addEventListener
         get isExecutingCommandsFromChatInput() { return chatRun !== undefined; },
         get commandsFromChatInputAbortController() { return chatRun?.controller ?? null; },
         activateScriptButtons, deactivateScriptButtons, pauseScriptExecution, stopScriptExecution,
-        mutatePreset, saveSourcePreset, deleteSourcePreset, renameSourcePreset, updateSourcePresetList, mutateGroupMember, mutateTag, previewTagImport, importTags, mutateReasoning, mutateTokenizer, navigateMedia, setMediaDisplay, setMessageVisibility, editMessageSender, truncateMessages, removeMessageFile, unlinkMessageMedia, sendSystemMessage, sendNarratorMessage, sendCommentMessage, sendManualMessage, setNarratorName, rerollPick, isActive: () => !disposed, isClosure: (value: unknown) => value !== null && typeof value === 'object' && closureIds.has(value), dispose };
+        mutatePreset, saveSourcePreset, deleteSourcePreset, renameSourcePreset, updateSourcePresetList, mutateGroupMember, mutateTag, previewTagImport, importTags, mutateReasoning, mutateTokenizer, navigateMedia, setMediaDisplay, setMediaCaption, setMessageVisibility, editMessageSender, truncateMessages, removeMessageFile, unlinkMessageMedia, sendSystemMessage, sendNarratorMessage, sendCommentMessage, sendManualMessage, setNarratorName, rerollPick, isActive: () => !disposed, isClosure: (value: unknown) => value !== null && typeof value === 'object' && closureIds.has(value), dispose };
 }

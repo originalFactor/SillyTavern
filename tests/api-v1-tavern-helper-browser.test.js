@@ -18,7 +18,7 @@ import { admitBrowserExecutionOperation, readBrowserExecutionOwner, saveBrowserE
 import { clearNativeAudioPlayers } from '../dist/src/headless/tavern-helper-audio-transport.js';
 import { stopTavernHelperBrowser } from '../dist/src/headless/tavern-helper-browser.js';
 import { createBrowserSlashService } from '../dist/src/headless/tavern-helper-browser-slash.js';
-import { publishNativeBrowserMediaDisplay, publishNativeBrowserMessageVisibility } from '../dist/src/headless/tavern-helper-chat-api.js';
+import { publishNativeBrowserMediaCaption, publishNativeBrowserMediaDisplay, publishNativeBrowserMessageVisibility } from '../dist/src/headless/tavern-helper-chat-api.js';
 import { getRegexSettings, validateRawRegexScripts } from '../dist/src/headless/regex-management.js';
 import { createBrowserRegexService } from '../dist/src/headless/tavern-helper-browser-regex.js';
 import { clearGenerations, createGeneration, fail } from '../dist/src/headless/generation-store.js';
@@ -4753,6 +4753,189 @@ describe('source-browser persisted media gallery navigation', () => {
         expect(() => publishNativeBrowserMediaDisplay(host, 0, 'list')).toThrow(expect.objectContaining({ status: 409, code: 'conflict' }));
         expect(publications).toBe(1);
         expect(fs.readFileSync(chat.file, 'utf8')).toBe(expected);
+    });
+    const captionInvocation = (caption, fields = {}) => ({ invocationId: crypto.randomUUID(), messageId: 0, mediaIndex: fields.mediaIndex ?? 0, caption, ...fields });
+    test('media.caption writes only the selected media title, preserves opaque bytes and retires the realm on real change', async () => {
+        const chat = await prepare();
+        chat.rows[1].extra.media[0].title = 'Old caption';
+        chat.rows[1].extra.media[1].vendor = { keep: 'second' };
+        const prefix = '\ufeff' + JSON.stringify(chat.rows[0]).replace(':', ' : ') + '\r\n \t\r\n';
+        const suffix = '\r\n' + JSON.stringify(chat.rows[2]).replace(':', ' : ') + '\n\r\n';
+        fs.writeFileSync(chat.file, prefix + JSON.stringify(chat.rows[1]) + suffix);
+        const expected = structuredClone(chat.rows[1]);
+        expected.extra.media[0].title = 'A <b>literal</b> {{macro}} caption';
+        const { owner } = await admitted(chat.selection), settings = fs.readFileSync(path.join(root, 'settings.json'));
+        const args = captionInvocation(expected.extra.media[0].title), before = fs.readFileSync(chat.file, 'utf8');
+        const result = await finish(owner, args, 'caption-publish', 'media.caption');
+        expect(result).toMatchObject({ state: 'done', result: expected.extra.media[0].title, requiresReview: true });
+        expect(fs.readFileSync(chat.file, 'utf8')).toBe(prefix + JSON.stringify(expected) + suffix);
+        expect(fs.readFileSync(path.join(root, 'settings.json'))).toEqual(settings);
+        expect(JSON.stringify(result)).not.toContain(privateKey);
+        expect((await browserResource(owner, 'caption-observe', 'slash.poll', { invocationId: args.invocationId })).body.result).toEqual(result);
+        expect((await browserResource(owner, 'caption-repeat', 'media.caption', args)).status).toBe(409);
+        expect((await browserResource(owner, 'caption-late-data', 'macro.snapshot')).status).toBe(409);
+        expect((await request('/tavern-helper/browser/renew', 'POST', identity(owner))).status).toBe(409);
+        expect(fs.readFileSync(chat.file, 'utf8')).toBe(prefix + JSON.stringify(expected) + suffix);
+        expect(before).not.toBe(fs.readFileSync(chat.file, 'utf8'));
+    });
+    test('media.caption writes the second media entry without touching sibling entries or metadata', async () => {
+        const chat = await prepare();
+        chat.rows[1].extra.media[1].vendor = { keep: ['原文', null, 7] };
+        const header = '\ufeff' + JSON.stringify(chat.rows[0]) + '\r\n';
+        fs.writeFileSync(chat.file, header + JSON.stringify(chat.rows[1]) + '\n' + JSON.stringify(chat.rows[2]) + '\n');
+        const expected = structuredClone(chat.rows[1]);
+        expected.extra.media[1].title = '第二张图';
+        const { owner } = await admitted(chat.selection);
+        const result = await finish(owner, captionInvocation('第二张图', { mediaIndex: 1 }), 'caption-second', 'media.caption');
+        expect(result).toMatchObject({ state: 'done', result: '第二张图', requiresReview: true });
+        expect(fs.readFileSync(chat.file, 'utf8')).toBe(header + JSON.stringify(expected) + '\n' + JSON.stringify(chat.rows[2]) + '\n');
+    });
+    test('media.caption no-op retains the grant and durable receipt without changing bytes', async () => {
+        const chat = await prepare();
+        chat.rows[1].extra.media[0].title = 'Already captioned';
+        writeChat(chat.file, chat.rows);
+        const { owner } = await admitted(chat.selection), before = fs.readFileSync(chat.file);
+        const args = captionInvocation('Already captioned'), result = await finish(owner, args, 'caption-noop', 'media.caption');
+        expect(result).toMatchObject({ state: 'done', result: 'Already captioned' });
+        expect(result.requiresReview).not.toBe(true);
+        expect((await browserResource(owner, 'caption-noop-repeat', 'media.caption', args)).body.result).toEqual(result);
+        expect((await browserResource(owner, 'caption-noop-conflict', 'media.caption', { ...args, caption: 'Different' })).status).toBe(409);
+        expect((await browserResource(owner, 'caption-noop-approved', 'macro.snapshot')).status).toBe(200);
+        expect(fs.readFileSync(chat.file)).toEqual(before);
+    });
+    test('media.caption preserves shared group rows and descriptors and rejects headerless/unselected chats', async () => {
+        const chat = await selectedGroupChat({ headerless: false });
+        const member = { name: 'Member-1', is_user: false, original_avatar: 'Member-1.png', mes: 'Group caption row', vendor: { keep: true },
+            extra: { media_index: 0, opaque: { keep: 2 }, media: [{ type: 'image', url: '/user/images/g1.png', title: 'old', vendor: { keep: 1 } }, { type: 'image', url: '/user/images/g2.png' }] } };
+        chat.rows.push(member);
+        const otherFile = path.join(directories.groups, 'caption-shared-group.json');
+        fs.writeFileSync(otherFile, JSON.stringify({ ...chat.group, name: 'Shared caption reference' }));
+        const prefix = '\ufeff' + chat.rows.slice(0, -1).map(row => JSON.stringify(row).replace(':', ' : ')).join('\r\n') + '\r\n \t\n';
+        fs.writeFileSync(chat.file, prefix + JSON.stringify(chat.rows.at(-1)) + '\r\n');
+        const descriptor = fs.readFileSync(chat.groupFile), other = fs.readFileSync(otherFile);
+        const { owner } = await admitted(chat.selection), expected = structuredClone(chat.rows.at(-1));
+        expected.extra.media[0].title = 'Group caption';
+        const result = await finish(owner, captionInvocation('Group caption', { messageId: chat.rows.length - 2 }), 'caption-group', 'media.caption');
+        expect(result).toMatchObject({ state: 'done', result: 'Group caption', requiresReview: true });
+        expect(fs.readFileSync(chat.file, 'utf8')).toBe(prefix + JSON.stringify(expected) + '\r\n');
+        expect(fs.readFileSync(chat.groupFile)).toEqual(descriptor);
+        expect(fs.readFileSync(otherFile)).toEqual(other);
+        expect(result).toMatchObject({ state: 'done', result: 'Group caption', requiresReview: true });
+        expect(fs.readFileSync(chat.file, 'utf8')).toBe(prefix + JSON.stringify(expected) + '\r\n');
+        expect(fs.readFileSync(chat.groupFile)).toEqual(descriptor);
+        expect(fs.readFileSync(otherFile)).toEqual(other);
+    });
+    test('media.caption requires explicit data approval', async () => {
+        const chat = await prepare(), { owner } = await admitted(chat.selection, ['dom', 'network']), before = fs.readFileSync(chat.file);
+        expect((await browserResource(owner, 'caption-denied', 'media.caption', captionInvocation('Denied'))).status).toBe(403);
+        expect(fs.readFileSync(chat.file)).toEqual(before);
+    });
+    test.each([
+        ['UUID', { invocationId: 'not-a-uuid' }], ['missing UUID', { invocationId: undefined }],
+        ['message negative', { messageId: -1 }], ['message fractional', { messageId: 0.5 }], ['message string', { messageId: '0' }], ['message missing', { messageId: undefined }],
+        ['mediaIndex negative', { mediaIndex: -1 }], ['mediaIndex fractional', { mediaIndex: 0.5 }], ['mediaIndex string', { mediaIndex: '0' }], ['mediaIndex missing', { mediaIndex: undefined }],
+        ['mediaIndex bool', { mediaIndex: true }],
+        ['caption missing', { caption: undefined }], ['caption null', { caption: null }], ['caption number', { caption: 3 }], ['caption array', { caption: ['x'] }],
+        ['caption oversized', { caption: 'x'.repeat(4097) }], ['unknown field', { path: 'another-chat.jsonl' }], ['candidate row', { message: { mes: 'Must not overwrite' } }],
+    ])('media.caption rejects invalid %s without publishing or retiring approval', async (_label, fields) => {
+        const chat = await prepare(), { owner } = await admitted(chat.selection), before = fs.readFileSync(chat.file);
+        const args = { ...captionInvocation('ok'), ...fields };
+        if (!('caption' in fields)) args.caption = 'ok';
+        expect((await browserResource(owner, 'caption-invalid', 'media.caption', args)).status).toBe(400);
+        expect(fs.readFileSync(chat.file)).toEqual(before);
+        expect((await browserResource(owner, 'caption-invalid-approved', 'macro.snapshot')).status).toBe(200);
+    });
+    test('media.caption rejects an out-of-range mediaIndex at publication without writing or retiring approval', async () => {
+        const chat = await prepare(), { owner } = await admitted(chat.selection), before = fs.readFileSync(chat.file);
+        const result = await finish(owner, captionInvocation('ok', { mediaIndex: 5 }), 'caption-out-of-range', 'media.caption');
+        expect(result).toMatchObject({ state: 'error', error: { code: 'validation', retryable: false } });
+        expect(result.requiresReview).not.toBe(true);
+        expect(fs.readFileSync(chat.file)).toEqual(before);
+        expect((await browserResource(owner, 'caption-out-of-range-approved', 'macro.snapshot')).status).toBe(200);
+    });
+    test.each([
+        ['missing message', chat => { chat.rows.splice(1, 1); }],
+        ['array extra', chat => { chat.rows[1].extra = []; }],
+        ['null extra', chat => { chat.rows[1].extra = null; }],
+        ['missing media', chat => { delete chat.rows[1].extra.media; }],
+        ['non-array media', chat => { chat.rows[1].extra.media = 'legacy'; }],
+        ['scalar entry', chat => { chat.rows[1].extra.media[0] = 'image.png'; }],
+    ])('media.caption rejects %s without retiring approval', async (label, mutate) => {
+        const chat = await selectedChat();
+        chat.rows[0].vendorHeader = { keep: true, secret: privateKey };
+        chat.rows[1] = gallery();
+        chat.rows.push({ name: 'Browser test', is_user: true, mes: 'Unrelated sibling', extra: { opaque: privateKey } });
+        mutate(chat);
+        writeChat(chat.file, chat.rows);
+        const inserted = chat.rows.findIndex(row => row && row.mes === 'Gallery message') - 1;
+        const { owner } = await admitted(chat.selection), before = fs.readFileSync(chat.file);
+        const result = await finish(owner, captionInvocation('Caption', { messageId: inserted >= 0 ? inserted : 1 }), 'caption-malformed', 'media.caption');
+        expect(result).toMatchObject({ state: 'error', error: { code: 'validation', retryable: false } });
+        expect(result.requiresReview).not.toBe(true);
+        expect(fs.readFileSync(chat.file)).toEqual(before);
+        expect((await browserResource(owner, 'caption-malformed-approved', 'macro.snapshot')).status).toBe(200);
+        await request('/tavern-helper/browser/stop', 'POST', { ...identity(owner), realmDestroyed: true });
+    });
+    test.each(['transcript', 'source'])('media.caption rejects approved %s drift before admission', async change => {
+        const chat = await prepare(), { owner } = await admitted(chat.selection);
+        if (change === 'transcript') fs.appendFileSync(chat.file, '\n ');
+        else fs.appendFileSync(path.join(extension, 'index.js'), '\n// caption source needs review');
+        const before = fs.readFileSync(chat.file);
+        const result = await browserResource(owner, 'caption-drift', 'media.caption', captionInvocation('Caption'));
+        expect(result.status).toBe(409); expect(result.body.error.details).toMatchObject({ requiresReview: true });
+        expect(fs.readFileSync(chat.file)).toEqual(before);
+    });
+    test.each([['character', 'accepted'], ['character', 'unknown'], ['shared-group', 'accepted'], ['shared-group', 'unknown']])('media.caption fences %s writes behind a %s generation', async (kind, status) => {
+        const chat = kind === 'character' ? await prepare() : await selectedGroupChat();
+        if (kind === 'character') {
+            chat.rows[1].extra = { ...chat.rows[1].extra, media_index: 0, media: [{ type: 'image', url: '/user/images/g1.png' }] };
+        } else {
+            chat.rows[0] = { name: 'Member-0', original_avatar: 'Member-0.png', is_user: false, mes: 'Reviewed group message', extra: { media_index: 0, media: [{ type: 'image', url: '/user/images/g1.png' }] } };
+        }
+        writeChat(chat.file, chat.rows);
+        const { owner } = await admitted(chat.selection), before = fs.readFileSync(chat.file);
+        const created = createGeneration({ handle: session.handle, characterId: kind === 'character' ? chat.selection.characterId : 'caption-another-group', chatId: chat.selection.chatId,
+            targetKind: kind === 'character' ? 'character' : 'group', clientRequestId: 'caption-generation-fence', type: 'normal', directories });
+        if (status === 'unknown') fail(created.record, 'unknown', 'Unresolved provider result');
+        const args = captionInvocation('Fenced', { messageId: kind === 'character' ? chat.rows.length - 2 : 0 }), result = await finish(owner, args, 'caption-fenced', 'media.caption');
+        expect(result).toMatchObject({ state: 'error', error: { code: 'conflict', retryable: false } });
+        expect(result.error.message).toContain(status === 'unknown' ? 'unresolved generation' : 'active generation');
+        expect(result.requiresReview).not.toBe(true);
+        expect((await browserResource(owner, 'caption-fenced-repeat', 'media.caption', args)).body.result).toEqual(result);
+        expect(fs.readFileSync(chat.file)).toEqual(before);
+    });
+    test('media.caption retains unknown publication certainty and never replays a failed atomic save', async () => {
+        const chat = await prepare(), original = fs.readFileSync(chat.file, 'utf8');
+        let expected = original, publications = 0;
+        const host = { session: () => session, selection: () => chat.selection, assertActive() {},
+            emit() { throw new Error('Caption editing must not emit an event'); },
+            publishNativeEffect(publish) {
+                publications++;
+                expected = original.replace(':', ' : ');
+                fs.writeFileSync(chat.file, expected);
+                publish();
+            } };
+        expect(() => publishNativeBrowserMediaCaption(host, 0, 0, 'Changed')).toThrow();
+        expect(publications).toBe(1);
+        expect(fs.readFileSync(chat.file, 'utf8')).not.toBe(original);
+        const { owner } = await admitted(chat.selection);
+        const args = captionInvocation('Changed');
+        createGeneration({ handle: session.handle, characterId: chat.selection.characterId, chatId: chat.selection.chatId,
+            targetKind: 'character', clientRequestId: 'caption-change-fence', type: 'normal', directories });
+        const result = await finish(owner, args, 'caption-unknown', 'media.caption');
+        expect(result).toMatchObject({ state: 'error', error: { code: 'conflict' } });
+        expect(result.requiresReview).not.toBe(true);
+        expect((await browserResource(owner, 'caption-unknown-repeat', 'media.caption', args)).body.result).toEqual(result);
+        expect(fs.readFileSync(chat.file, 'utf8')).not.toBe(original);
+    });
+    test('media.caption rejects late browser replies and duplicate request identities without a second write', async () => {
+        const chat = await prepare(), { owner } = await admitted(chat.selection);
+        const args = captionInvocation('First'), first = await finish(owner, args, 'caption-dup', 'media.caption');
+        expect(first).toMatchObject({ state: 'done', result: 'First', requiresReview: true });
+        const saved = fs.readFileSync(chat.file);
+        expect((await browserResource(owner, 'caption-dup', 'media.caption', args)).status).toBe(409);
+        expect((await browserResource(owner, 'caption-dup-late', 'media.caption', { ...args, caption: 'Second' })).status).toBe(409);
+        expect(fs.readFileSync(chat.file)).toEqual(saved);
     });
     test.each([['left', 0, 2], ['right', 1, 0], ['right', 0, 1]])('persists %s gallery selection %s to %s with complete callback metadata and exact unrelated bytes', async (direction, current, next) => {
         const chat = await prepare();

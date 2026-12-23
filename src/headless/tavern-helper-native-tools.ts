@@ -114,7 +114,8 @@ export class NativeHelperFunctionTools {
         const thisTools = this;
         const ToolManager = Object.freeze({
             ...methods,
-            get RECURSE_LIMIT() { return thisTools.registry.RECURSE_LIMIT; },
+            get RECURSE_LIMIT() { assertActive(); return thisTools.registry.RECURSE_LIMIT; },
+            set RECURSE_LIMIT(value: number) { assertActive(); thisTools.registry.setRecurseLimit(value); },
             initToolSlashCommands: (): void => {
                 assertActive();
                 if (!initToolSlashCommands) throw new ApiError(422, 'unsupported', 'Tool Slash command initialization requires a live native script Slash owner.');
@@ -124,7 +125,16 @@ export class NativeHelperFunctionTools {
                 assertActive();
                 if (!host) throw new ApiError(422, 'unsupported', 'Native tool errors require a selected authenticated chat and connected display.');
                 if (!Array.isArray(errors) || errors.length > 128) throw new ApiError(400, 'validation', 'Tool errors require at most 128 error records.');
-                const text = errors.map(error => `${error.cause}: ${error.message}`).join('\n');
+                const toolErrorText = (error: unknown): string => {
+                    if (error instanceof Error) return `${error.cause ?? error.name}: ${error.message}`;
+                    if (error && typeof error === 'object') {
+                        const name = 'cause' in error && error.cause !== undefined ? error.cause : 'name' in error ? error.name : undefined;
+                        const message = 'message' in error ? error.message : undefined;
+                        if (name !== undefined || message !== undefined) return `${name}: ${message}`;
+                    }
+                    return String(error);
+                };
+                const text = errors.map(toolErrorText).join('\n');
                 if (text.length > 65_536) throw new ApiError(400, 'validation', 'Tool error details exceed 65536 UTF-16 code units.');
                 display ??= createNativeDisplayApi({ ...host, assertActive: () => { assertActive(); host.assertActive(); } });
                 const status = display.api.nativeDisplay.getSurface();

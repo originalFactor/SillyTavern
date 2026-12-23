@@ -232,3 +232,32 @@ blindly implementing every broad category above. In particular, the latest
 continuation work only corrected native refresh/redraw test expectations and
 passed `pnpm build` plus the four focused Jest suites recorded in the handoff;
 that result is not full integration acceptance.
+
+The following continuation closed three executable contracts with tests
+(recorded in the inventory's Remaining closure checklist):
+
+- Media captioning: `.mes_img_caption` is enabled only with an admitted host
+  callback and persists the selected raw media entry's title through the
+  data-approved `media.caption` operation (`browser-v213`, durable receipt,
+  owner/generation/CAS/shared-chat fences, no-op receipts, retire-on-change).
+  The pinned package defines no callable caption provider or Stable Diffusion
+  image-generation API, so no `media.generate` operation exists; provider
+  captioning/SD generation is explicit-unsupported.
+- ToolManager lifecycle: both facades accept validated process-local
+  `RECURSE_LIMIT` assignment (reset with the owner) and normalize plain
+  error records; the source capability matrix (25 provider IDs) is pinned by
+  tests. Source raw/quiet tool registration remains explicit-unsupported, so
+  `features.toolCalling` stays false.
+- Prompt Manager/editor: revision-checked `edit`/`add`/`remove`/`reorder`/`toggle`
+  operations are exposed at `POST /api/v1/prompt-manager/operations` and
+  `POST /api/v1/presets/chat-completion/{name}/prompts` (active `in_use` or
+  named preset) on the existing write paths with private-leaf, opaque-field,
+  alias, order and connection-consent preservation. Browser DOM editable
+  Prompt Manager UI and source extension settings/QuickReply DOM init have no
+  callable pinned source module and remain recorded as such.
+
+Known pre-existing failures observed while verifying (not introduced by this
+continuation; reproduce identically with the changes stashed):
+`tests/headless-tavern-helper-browser-presets.test.js` "applies OpenAI callback
+public overrides, settings patches and explicit controls once" (expects
+`image_inlining: true`, receives `false`).

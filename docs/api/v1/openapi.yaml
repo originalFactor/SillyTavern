@@ -742,6 +742,39 @@ paths:
       responses:
         '200': { description: User preset removed. }
         '409': { description: Revision conflict, active preset or protected built-in. }
+  /api/v1/presets/chat-completion/{name}/prompts:
+    parameters:
+      - { name: name, in: path, required: true, schema: { type: string, maxLength: 512 } }
+    post:
+      operationId: editPresetPrompts
+      summary: Apply bounded Prompt Manager edit operations to the active (in_use) or a named Chat Completion preset.
+      description: |
+        Body is {expectedRevision, operations} using the same operation schema as
+        POST /api/v1/prompt-manager/operations. For in_use, expectedRevision is the
+        active Helper preset revision; for a named preset it is the inspected file
+        revision. Routes through the existing active-patch / source-preset save path
+        so private leaves, unknown fields, aliases, other character prompt orders
+        and provider connection consent rules stay enforced, and response
+        credentials remain redacted. Prompt markers cannot be removed.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [expectedRevision, operations]
+              properties:
+                expectedRevision: { type: string }
+                operations:
+                  type: array
+                  minItems: 1
+                  maxItems: 256
+                  items: { type: object, additionalProperties: false, properties: { op: { type: string, enum: [edit, add, remove, reorder, toggle] }, identifier: { type: string }, index: { type: integer }, enabled: { type: boolean } } }
+      responses:
+        '200': { description: Updated preset document (in_use returns {prompts, prompt_order, revision}). }
+        '400': { description: Malformed operation list or invalid operation value. }
+        '409': { description: Stale revision or duplicate prompt identifier. }
+        '422': { description: Private leaf or identity retention failure. }
   /api/v1/presets/{kind}/{name}/default:
     parameters:
       - { name: kind, in: path, required: true, schema: { type: string, enum: [chat-completion, context, instruct, sysprompt, reasoning] } }
@@ -1658,7 +1691,7 @@ paths:
                         messages.system, messages.narrator, messages.comment, messages.user, messages.assistant, messages.narrator-name, messages.reroll-pick, messages.visibility, messages.sender, messages.truncate, messages.file.delete, messages.media.unlink,
                         groups.snapshot, groups.member, enums.snapshot, tags.mutate, tags.import, tags.import.preview, user.identity, openai.settings, display.snapshot, avatar-ui.snapshot, avatar-ui.geometry,
                         display.mode.set,
-                        gallery.list, media.read, media.upload, media.delete, media.navigate, media.display, files.read, files.readText, files.upload, files.delete, attachments.snapshot, attachments.inspect, attachments.link, attachments.change,
+                        gallery.list, media.read, media.upload, media.delete, media.navigate, media.display, media.caption, files.read, files.readText, files.upload, files.delete, attachments.snapshot, attachments.inspect, attachments.link, attachments.change,
                         audio.snapshot, audio.settings.save, audio.playlist.save, audio.command, macro.snapshot, macro.commit, slash.start, slash.poll, slash.ack, slash.cancel, slash.call, slash.control,
                         generation.start, generation.poll, generation.ack, generation.ack.chunk, generation.cancel, generation.models, generation.proxies, generation.toolBatch.claim, generation.toolCall.claim, generation.toolCall.result,
                         generation.prompts.register, generation.prompts.remove, generation.prompts.release, generation.prompts.poll, generation.prompts.ack]
@@ -2416,6 +2449,12 @@ paths:
                         Raw transcript CAS, shared generation/owner fences and byte-preservation rules match media.navigate.
                         The exact display string is the result; changed rows require fresh review and unchanged rows retain approval.
                         Both controls share the per-row pending/uncertain fence. Duplicate/lost receipts never replay.
+                        media.caption uses {invocationId,messageId,mediaIndex,caption} for data-approved source image caption editing.
+                        messageId indexes the selected chat messages (0-based) and mediaIndex indexes the raw extra.media array;
+                        caption is bounded UTF-8 text of at most 4096 bytes stored verbatim in the selected entry's title with no
+                        HTML or macro evaluation. Other media entries, message/header/opaque fields and files are preserved.
+                        The exact caption is returned; changed rows return requiresReview:true and destroy the old realm, while
+                        unchanged rows retain approval. Caption editing never invokes a provider and no image-generation API exists.
                         messages.file.delete takes exactly {invocationId,messageId,fileIndex} with a UUID and nonnegative safe integer
                         indices into the reviewed canonical chat. It requires data and independent files approval; the server derives
                         the safe account file URL from the selected attachment, never from caller URL or replacement-row fields.
@@ -4394,6 +4433,47 @@ paths:
         '200': { description: Saved configuration with new revision. }
         '400': { description: Malformed or oversized prompt configuration. }
         '409': { description: Configuration changed; reload before saving. }
+  /api/v1/prompt-manager/operations:
+    post:
+      operationId: editPromptManager
+      summary: Apply bounded Prompt Manager edit operations against the inspected revision.
+      description: |
+        Body is {expectedRevision, operations}. Each operation is one of
+        edit {identifier, content?, name?, role?, enabled?, injection_position?, injection_depth?, injection_order?, injection_trigger?},
+        add {identifier?, name, content?, role?, enabled?, position?, depth?, order?, insertion_index?},
+        remove {identifier}, reorder {identifier, index} or toggle {identifier, enabled}.
+        Marker prompts cannot be removed. Unknown operations or fields, unknown
+        identifiers, duplicate identifiers and out-of-range values reject with
+        400/409 before any write. Applies via the same revision-checked write as
+        PUT /prompt-manager, preserving opaque prompt/order fields and unrelated settings.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [expectedRevision, operations]
+              properties:
+                expectedRevision: { type: string }
+                operations:
+                  type: array
+                  minItems: 1
+                  maxItems: 256
+                  items: { type: object, additionalProperties: false, properties: { op: { type: string, enum: [edit, add, remove, reorder, toggle] }, identifier: { type: string }, index: { type: integer }, enabled: { type: boolean } } }
+      responses:
+        '200':
+          description: Saved Prompt Manager document with new revision.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [revision, prompts, order]
+                properties:
+                  revision: { type: string }
+                  prompts: { type: array, maxItems: 128, items: { type: object, additionalProperties: true } }
+                  order: { type: array, maxItems: 128, items: { type: object, additionalProperties: true } }
+        '400': { description: Malformed operation list or invalid operation value. }
+        '409': { description: Stale revision or duplicate prompt identifier. }
   /api/v1/capabilities:
     get:
       operationId: getCapabilities

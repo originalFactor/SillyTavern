@@ -820,6 +820,30 @@ export function publishNativeBrowserMediaDisplay(host: NativeHelperHost, message
     return display;
 }
 
+/** Source image caption editing changes only the selected raw media entry's title text. */
+export function publishNativeBrowserMediaCaption(host: NativeHelperHost, messageId: number, mediaIndex: number, caption: string): string {
+    if (!Number.isSafeInteger(messageId) || messageId < 0) throw new ApiError(400, 'validation', 'Media caption messageId must be a nonnegative safe integer.');
+    if (!Number.isSafeInteger(mediaIndex) || mediaIndex < 0) throw new ApiError(400, 'validation', 'Media caption mediaIndex must be a nonnegative safe integer.');
+    if (typeof caption !== 'string' || Buffer.byteLength(caption, 'utf8') > 4096) throw new ApiError(400, 'validation', 'Media caption must be bounded UTF-8 text.');
+    const guard = guardFor(host), document = readDocument(guard, host, true);
+    if (messageId >= document.messages.length) throw new ApiError(400, 'validation', 'Media caption messageId is outside the selected chat.');
+    const message = document.messages[messageId];
+    const extra = message.extra;
+
+    if (!extra || typeof extra !== 'object' || Array.isArray(extra)) throw new ApiError(400, 'validation', 'Media caption requires an object extra container.');
+    const media = (extra as JsonObject).media;
+    if (!Array.isArray(media) || mediaIndex >= media.length) throw new ApiError(400, 'validation', 'Media caption mediaIndex is outside extra.media.');
+    const selected = media[mediaIndex];
+    if (!selected || typeof selected !== 'object' || Array.isArray(selected)) throw new ApiError(400, 'validation', 'Media caption requires an object media entry.');
+    if ((selected as JsonObject).title === caption) {
+        recheck(host, guard);
+        return caption;
+    }
+    (selected as JsonObject).title = caption;
+    writeDocument(host, guard, document.rows, [{ messageId, message }]);
+    return caption;
+}
+
 /** Source-selected canonical ids only; retain every unrelated raw row and message field. */
 export function publishNativeBrowserMessageVisibility(host: NativeHelperHost, messageIds: number[], hidden: boolean): string {
     if (!Array.isArray(messageIds) || messageIds.length > 500) throw new ApiError(400, 'validation', 'Visibility messageIds must contain at most 500 strictly increasing nonnegative safe integers.');

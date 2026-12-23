@@ -58,6 +58,30 @@ describe('source browser function tool commands', () => {
         limit = 51;
         expect(() => registry.RECURSE_LIMIT).toThrow('1..50');
     });
+    test('ToolManager RECURSE_LIMIT assignment is process-local, validated and retired with the owner', () => {
+        const { context, window } = hostFixture();
+        expect(context.ToolManager.RECURSE_LIMIT).toBe(7);
+        context.ToolManager.RECURSE_LIMIT = 12;
+        expect(context.ToolManager.RECURSE_LIMIT).toBe(12);
+        for (const invalid of [0, 51, 1.5, '5', null, NaN]) expect(() => { context.ToolManager.RECURSE_LIMIT = invalid; }).toThrow('1..50');
+        expect(context.ToolManager.RECURSE_LIMIT).toBe(12);
+        window.dispatchEvent(new window.Event('pagehide'));
+        expect(() => context.ToolManager.RECURSE_LIMIT).toThrow('owning browser realm');
+        expect(() => { context.ToolManager.RECURSE_LIMIT = 9; }).toThrow('owning browser realm');
+    });
+    test('ToolManager showToolCallError accepts plain error records and rejects non-arrays', () => {
+        const { context, showDetails, errorToast, window } = hostFixture();
+        expect(() => context.ToolManager.showToolCallError('not-an-array')).toThrow('array');
+        context.ToolManager.showToolCallError([{ cause: 'lookup', message: 'plain failure' }]);
+        const options = window.toastr.error.mock.calls[0][2];
+        options.onclick();
+        expect(errorToast.remove).toHaveBeenCalledTimes(1);
+        expect(showDetails).toHaveBeenCalledWith('Tool Calling Errors', 'lookup: plain failure', expect.any(Object));
+        context.ToolManager.showToolCallError([{ name: 'OtherError', message: 'named' }, 'bare-text']);
+        const second = window.toastr.error.mock.calls[1][2];
+        second.onclick();
+        expect(showDetails).toHaveBeenLastCalledWith('Tool Calling Errors', 'OtherError: named<br>undefined: bare-text', expect.any(Object));
+    });
 
     test('initialization synchronously restores all source commands and aliases without touching tools or other commands', async () => {
         const { registry, parser, commands, initToolSlashCommands } = fixture();

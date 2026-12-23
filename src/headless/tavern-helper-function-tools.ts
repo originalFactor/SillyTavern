@@ -19,11 +19,22 @@ export type RegisteredFunctionTool = {
 
 /** Serialized into the approved extension realm; no Node or module state. */
 export function createNativeFunctionToolRegistry(recurseLimit = 5, getToolSettings?: () => { mainApi: unknown; settings: Record<string, any>; model: string }, isError: (value: unknown) => value is Error = (value): value is Error => value instanceof Error, getRecurseLimit?: () => number) {
+    // Source ToolManager.RECURSE_LIMIT is assigned from oai_settings.tool_call_recurse_limit
+    // (openai.js:4399,7060). This adapter keeps that write process-local and owner-fenced:
+    // it never persists settings and resets when the facade cleans up.
+    let recurseLimitOverride: number | undefined;
     const readRecurseLimit = () => {
+        if (recurseLimitOverride !== undefined) return recurseLimitOverride;
         const value = getRecurseLimit ? getRecurseLimit() : recurseLimit;
         if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > 50) throw new TypeError('Function tool recursion limit must be an integer within 1..50.');
         return value;
     };
+    const writeRecurseLimit = (value: unknown) => {
+        if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > 50) throw new TypeError('Function tool recursion limit must be an integer within 1..50.');
+        recurseLimitOverride = value;
+        return value;
+    };
+    const resetRecurseLimit = () => { recurseLimitOverride = undefined; };
     readRecurseLimit();
     const MAX_TOOLS = 32;
     const MAX_CATALOG_BYTES = 262_144;
@@ -237,6 +248,8 @@ export function createNativeFunctionToolRegistry(recurseLimit = 5, getToolSettin
     }
     return {
         get RECURSE_LIMIT() { return readRecurseLimit(); },
+        setRecurseLimit(value: unknown) { return writeRecurseLimit(value); },
+        resetRecurseLimit,
         isToolCallingSupported,
         parseToolCalls,
         async registerFunctionToolsOpenAI(data: { tools?: unknown; tool_choice?: unknown }, lifecycle?: { assertActive(): void }): Promise<void> {

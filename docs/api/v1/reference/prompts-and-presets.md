@@ -10,10 +10,12 @@
 - [GET /api/v1/presets/{kind}/{name}/default](#ep-get-api-v1-presets-kind-name-default)
 - [PUT /api/v1/presets/{kind}/{name}](#ep-put-api-v1-presets-kind-name)
 - [DELETE /api/v1/presets/{kind}/{name}](#ep-delete-api-v1-presets-kind-name)
+- [POST /api/v1/presets/chat-completion/{name}/prompts](#ep-post-api-v1-presets-chat-completion-name-prompts)
 - [POST /api/v1/presets/{kind}/{name}/activate](#ep-post-api-v1-presets-kind-name-activate)
 - [GET /api/v1/presets/{kind}/{name}/export](#ep-get-api-v1-presets-kind-name-export)
 - [GET /api/v1/prompt-manager](#ep-get-api-v1-prompt-manager)
 - [PUT /api/v1/prompt-manager](#ep-put-api-v1-prompt-manager)
+- [POST /api/v1/prompt-manager/operations](#ep-post-api-v1-prompt-manager-operations)
 
 <a id="ep-put-api-v1-instruct-mode"></a>
 
@@ -354,3 +356,56 @@ Replace the inspected active prompt configuration without changing provider sett
 - `200`: Saved configuration with new revision.
 - `400`: Malformed or oversized prompt configuration.
 - `409`: Configuration changed; reload before saving.
+
+<a id="ep-post-api-v1-prompt-manager-operations"></a>
+
+## POST /api/v1/prompt-manager/operations
+
+**METHOD**: `POST`
+
+**ENDPOINT**: `/api/v1/prompt-manager/operations`
+
+Apply bounded Prompt Manager edit operations against the inspected active document revision.
+
+**PARAMS**
+- None.
+
+**HEADERS**
+- No endpoint-specific headers. Apply the [global authentication and content-type rules](../chapters/global-concepts.md).
+
+**BODY**
+- Required `application/json`
+  - `expectedRevision` (string, required)
+  - `operations` (array of 1..256 objects, required). Each operation is one of `edit {identifier, content?, name?, role?, enabled?, injection_position?, injection_depth?, injection_order?, injection_trigger?}`, `add {identifier?, name, content?, role?, enabled?, position?, depth?, order?, insertion_index?}`, `remove {identifier}`, `reorder {identifier, index}` or `toggle {identifier, enabled}`. Unknown fields and marker removal reject before writing.
+
+**RETURN**
+- `200`: Saved Prompt Manager document with new revision; opaque prompt/order fields and unrelated settings preserved.
+- `400`: Malformed operation list or invalid operation value.
+- `409`: Stale revision or duplicate prompt identifier.
+
+<a id="ep-post-api-v1-presets-chat-completion-name-prompts"></a>
+
+## POST /api/v1/presets/chat-completion/{name}/prompts
+
+**METHOD**: `POST`
+
+**ENDPOINT**: `/api/v1/presets/chat-completion/{name}/prompts`
+
+Apply the same Prompt Manager edit operations to the active (`in_use`) or a named Chat Completion preset.
+
+**PARAMS**
+- `name` (path, required): `in_use` or an existing Chat Completion preset name.
+
+**HEADERS**
+- No endpoint-specific headers. Apply the [global authentication and content-type rules](../chapters/global-concepts.md).
+
+**BODY**
+- Required `application/json`
+  - `expectedRevision` (string, required): active Helper preset revision for `in_use`, or the inspected preset file revision for a named preset.
+  - `operations` (array of 1..256 objects, required): same operation schema as `POST /api/v1/prompt-manager/operations`.
+
+**RETURN**
+- `200`: Updated preset document (for `in_use`: `{prompts, prompt_order, revision}`). Private leaves, unknown fields, aliases, other character prompt orders and connection consent rules stay enforced; response credentials remain redacted.
+- `400`: Malformed operation list or invalid operation value.
+- `409`: Stale revision or duplicate prompt identifier.
+- `422`: Private leaf or identity retention failure.

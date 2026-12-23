@@ -21,9 +21,9 @@ import express from 'express';
 import { API_V1_VERSION, ApiError, asyncHandler, ensureRequestId, requireObject, requireSafeId, sendApiError } from '../headless/contract.js';
 import { deleteCharacter, exportCharacter, importCharacter, replaceCharacterAvatar, saveCharacter } from '../headless/character-management.js';
 import { createGroupChat, deleteGroup, deleteGroupChat, deleteGroupMessage, editGroupMessage, getGroup, listGroupChats, listGroups, loadGroupCharacters, readGroupChat, renderGroupChat, resolveGroupChat, saveGroup, selectGroupSwipe } from '../headless/group-management.js';
-import { activePreset, activatePreset, deletePreset, exportPreset, getDefaultPreset, getPreset, listPresets, savePreset, saveActivePreset, setInstructEnabled } from '../headless/presets.js';
+import { activePreset, activatePreset, deletePreset, editPresetPrompts, exportPreset, getDefaultPreset, getPreset, listPresets, savePreset, saveActivePreset, setInstructEnabled } from '../headless/presets.js';
 import { publicConfiguration } from '../headless/redaction.js';
-import { readPromptManager, savePromptManager } from '../headless/prompt-manager.js';
+import { editPromptManager, readPromptManager, savePromptManager } from '../headless/prompt-manager.js';
 import { chatSampling, readChatSampling, saveChatSampling, readGroupSampling, saveGroupSampling } from '../headless/chat-sampling.js';
 import { applyPersonaContext, clearPersonaChatLock, deletePersona, listPersonas, readPersonaChatLock, readPersonaContext, savePersona, selectPersona } from '../headless/persona-management.js';
 import { readChatAuthorNote, saveChatAuthorNote, readGroupAuthorNote, saveGroupAuthorNote } from '../headless/chat-author-note.js';
@@ -387,6 +387,9 @@ router.get('/presets/:kind/:name', asyncHandler(async (request, response) => {
 router.put('/presets/:kind/:name', asyncHandler(async (request, response) => {
     response.json(savePreset(createSession(request), request.params.kind, request.params.name, request.body));
 }));
+router.post('/presets/chat-completion/:name/prompts', asyncHandler(async (request, response) => {
+    response.json(editPresetPrompts(createSession(request), request.params.name, request.body));
+}));
 router.delete('/presets/:kind/:name', asyncHandler(async (request, response) => {
     response.json(deletePreset(createSession(request), request.params.kind, request.params.name, request.query.expectedRevision));
 }));
@@ -681,6 +684,10 @@ router.get('/prompt-manager', asyncHandler(async (request, response) => {
 
 router.put('/prompt-manager', asyncHandler(async (request, response) => {
     response.json(savePromptManager(createSession(request), request.body));
+}));
+
+router.post('/prompt-manager/operations', asyncHandler(async (request, response) => {
+    response.json(editPromptManager(createSession(request), request.body));
 }));
 
 router.use('/proxy-presets', (_request, response, next) => {

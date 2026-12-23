@@ -6,6 +6,7 @@ import lodash from 'lodash';
 import { ApiError, requireObject, requirePresetName } from './contract.js';
 import { hasCredentialValues, isCredentialField, publicConfiguration } from './redaction.js';
 import { activePromptOrder, validatePromptManager } from './prompt-manager.js';
+import { applyPromptManagerOperations } from './prompt-editor.js';
 import { PRESET_SETTING_KEYS, PRESET_CONNECTION_FIELDS } from './preset-mapping.js';
 import { readSettings, writeSettings, type HeadlessSession } from './session.js';
 import { serverDirectory } from '../server-directory.js';
@@ -248,6 +249,72 @@ export function saveActivePreset(session: HeadlessSession, kind: string, value: 
 export function saveActiveTavernHelperSourcePreset(session: HeadlessSession, value: unknown) {
     prepareActiveTavernHelperSourcePresetSave(session, value)();
     return activeTavernHelperSourcePreset(session);
+}
+
+/**
+ * Edit Prompt Manager fields (add/edit/remove/reorder/toggle) of the active
+ * ("in_use") or a named Chat Completion preset from a bounded operation list.
+ * Every other preset field, private leaf, alias and opaque key is retained by
+ * routing through the same active-patch / source-preset save paths.
+ */
+export function editPresetPrompts(session: HeadlessSession, name: string, body: unknown) {
+    const input = requireObject(body, 'prompt editor request');
+    if (Object.keys(input).some(key => key !== 'expectedRevision' && key !== 'operations')) throw new ApiError(400, 'validation', 'Prompt editor request accepts only expectedRevision and operations.');
+    if (typeof input.expectedRevision !== 'string' || !input.expectedRevision) throw new ApiError(400, 'validation', 'Prompt editor requires an inspected expectedRevision.');
+    if (name === 'in_use') {
+        const settings = readSettings(session.directories);
+        const current = activePromptDocumentFromSettings(settings);
+        const next = applyPromptManagerOperations(current, input.operations);
+        const active = activeTavernHelperSourcePreset(session);
+        if (active.revision !== input.expectedRevision) throw new ApiError(409, 'conflict', 'Active preset changed. Reload before saving.');
+        prepareActiveTavernHelperSourcePresetSave(session, { expectedRevision: active.revision, preset: {
+            prompts: next.prompts,
+            prompt_order: [{ character_id: 100001, order: next.order }],
+        } })();
+        return { prompts: next.prompts, prompt_order: [{ character_id: 100001, order: next.order }], revision: activePreset(session, 'chat-completion').revision };
+    }
+    const found = resolvePreset(session, 'chat-completion', name);
+    if (found.revision !== input.expectedRevision) throw new ApiError(409, 'conflict', 'Preset changed since it was opened. Reload before saving.');
+    const original = found.preset as Record<string, unknown>;
+    const current = presetPromptDocument(original);
+    const next = applyPromptManagerOperations(current, input.operations);
+    // Route through the source public projection so private credential-like leaves
+    // stay write-only on the stored file exactly as saveTavernHelperSourcePreset expects.
+    const proposed = structuredClone(publicConfiguration(original) as Record<string, unknown>);
+    proposed.prompts = next.prompts;
+    proposed.prompt_order = mergeGlobalPromptOrder(proposed.prompt_order, next.order);
+    saveTavernHelperSourcePreset(session, name, proposed, found.revision);
+    return getPreset(session, 'chat-completion', name);
+}
+
+function presetPromptDocument(preset: Record<string, unknown>) {
+    const prompts = Array.isArray(preset.prompts) ? (preset.prompts as unknown[]).filter((p): p is Record<string, unknown> => !!p && typeof p === 'object' && !Array.isArray(p)) : [];
+    const orders = Array.isArray(preset.prompt_order) ? preset.prompt_order as Array<Record<string, unknown>> : [];
+    const global = orders.find(order => order && String(order.character_id) === '100001') ?? orders.find(order => order && String(order.character_id) === '100000');
+    const known = new Set(prompts.map(prompt => String(prompt.identifier)));
+    const order = Array.isArray(global?.order)
+        ? (global.order as Array<Record<string, unknown>>).filter(entry => !!entry && typeof entry === 'object' && known.has(String(entry.identifier))) as Array<{ identifier: string; enabled: boolean; [key: string]: unknown }>
+        : prompts.map(prompt => ({ identifier: String(prompt.identifier), enabled: prompt.enabled !== false }));
+    return { prompts: structuredClone(prompts), order: structuredClone(order) };
+}
+
+function mergeGlobalPromptOrder(previous: unknown, order: Array<{ identifier: string; enabled: boolean; [key: string]: unknown }>) {
+    const existing = Array.isArray(previous) ? previous as Array<Record<string, unknown>> : [];
+    const global = existing.find(entry => entry && String(entry.character_id) === '100001');
+    const others = existing.filter(entry => !(entry && String(entry.character_id) === '100001'));
+    return [...others, { ...(global ?? {}), character_id: 100001, order }];
+}
+
+function activePromptDocumentFromSettings(settings: TavernHelperApplicationSettings) {
+    const oai = (settings.oai_settings ?? {}) as Record<string, unknown>;
+    const prompts = Array.isArray(oai.prompts) ? (oai.prompts as unknown[]).filter((p): p is Record<string, unknown> => !!p && typeof p === 'object' && !Array.isArray(p)) : [];
+    const orders = Array.isArray(oai.prompt_order) ? oai.prompt_order as Array<Record<string, unknown>> : [];
+    const global = orders.find(order => order && String(order.character_id) === '100001') ?? orders.find(order => order && String(order.character_id) === '100000');
+    const known = new Set(prompts.map(prompt => String(prompt.identifier)));
+    const order = Array.isArray(global?.order)
+        ? (global.order as Array<Record<string, unknown>>).filter(entry => !!entry && typeof entry === 'object' && known.has(String(entry.identifier))) as Array<{ identifier: string; enabled: boolean; [key: string]: unknown }>
+        : prompts.map(prompt => ({ identifier: String(prompt.identifier), enabled: prompt.enabled !== false }));
+    return { prompts: structuredClone(prompts), order: structuredClone(order) };
 }
 
 /** Validate and retain private source data before a separately fenced publication. */
@@ -961,7 +1028,10 @@ export function prepareSourcePresetManagerListUpdate(session: HeadlessSession, i
     const target: SourcePresetTarget = { preset: primary.preset, revision: primary.revision, checkCurrent: assertCurrent };
     const activate = kind === 'chat-completion' ? undefined : prepareSourcePresetManagerSelection(session, kind, name, target);
     const visible = publicConfiguration(primary.preset);
-    if (kind === 'chat-completion') validatePreset(kind, removeCredentials(primary.preset), 'source');
+    // The source migrates the detached copy before handing it to BEFORE listeners
+    // and before applying their returned deltas. Return the same migrated view so
+    // callers cannot turn a legacy image/video key back into a live setting.
+    if (kind === 'chat-completion') { migrateChatCompletionPreset(visible); validatePreset(kind, removeCredentials(primary.preset), 'source'); }
     let consumed = false, effectAttempted = false;
     target.beforeWrite = () => { assertCurrent(); effectAttempted = true; };
     const unknown = () => new ApiError(409, 'unknown', 'Source preset list selection was already attempted or may be partial. Inspect the catalog and active settings; do not replay.');

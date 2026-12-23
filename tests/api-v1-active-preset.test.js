@@ -430,3 +430,78 @@ describe('revision-checked active Chat Completion preset edits', () => {
         expect(fs.readFileSync(path.join(directories.openAI_Settings, 'Loaded.json'), 'utf8')).toBe(JSON.stringify({ temperature: 0.1 }));
     });
 });
+
+describe('revision-checked preset prompt editor operations', () => {
+    test('edits active (in_use) prompts by identifier and preserves private leaves, other orders and the named file', async () => {
+        const inspected = await workerRequest();
+        const file = fs.readFileSync(path.join(directories.openAI_Settings, 'Loaded.json'), 'utf8');
+        const result = await request('/presets/chat-completion/in_use/prompts', 'POST', { expectedRevision: inspected.revision, operations: [
+            { op: 'edit', identifier: 'main', content: 'Edited active instruction' },
+            { op: 'add', identifier: 'extra', name: 'Extra', content: 'Extra prompt', insertion_index: 0 },
+            { op: 'reorder', identifier: 'extra', index: 1 },
+            { op: 'toggle', identifier: 'main', enabled: false },
+        ] });
+        expect(result.status).toBe(200);
+        expect(result.body.prompts.find(prompt => prompt.identifier === 'main').content).toBe('Edited active instruction');
+        expect(result.body.prompts.find(prompt => prompt.identifier === 'main').future_native).toEqual({ retained: true });
+        expect(result.body.prompts.find(prompt => prompt.identifier === 'extra')).toMatchObject({ name: 'Extra', content: 'Extra prompt', role: 'system' });
+        expect(result.body.prompt_order.find(order => order.character_id === 100001).order).toEqual([
+            { identifier: 'main', enabled: false }, { identifier: 'extra', enabled: true },
+        ]);
+        const saved = readSettings(directories);
+        expect(saved.oai_settings.api_key_custom).toBeUndefined(); expect(saved.oai_settings.custom_url).toBe('https://provider.invalid/v1');
+        expect(saved.oai_settings.prompt_order.find(order => order.character_id === 42)).toEqual(otherOrder);
+        expect(saved.oai_settings.extensions).toEqual({ future_extension: { retained: true } });
+        expect(saved.oai_settings.future_provider_field).toEqual({ keep: true });
+        expect(fs.readFileSync(path.join(directories.openAI_Settings, 'Loaded.json'), 'utf8')).toBe(file);
+        expect(JSON.stringify(result.body)).not.toContain('active-provider-secret');
+        expect((await request('/presets/chat-completion/in_use/prompts', 'POST', { expectedRevision: inspected.revision, operations: [{ op: 'edit', identifier: 'main', content: 'Stale' }] })).status).toBe(409);
+    });
+    test('edits a named Chat Completion preset prompt file without changing active settings or credentials', async () => {
+        const named = await request('/presets/chat-completion/Loaded');
+        const preset = {
+            temperature: 0.2, prompts: [
+                { identifier: 'main', name: 'Main', role: 'system', content: 'Named instruction', system_prompt: true, marker: false, future_native: { retained: true } },
+                { identifier: 'chatHistory', marker: true, system_prompt: true },
+                { identifier: 'custom', name: 'Custom', role: 'user', content: 'Custom instruction', system_prompt: false },
+            ],
+            prompt_order: [{ character_id: 100001, order: [{ identifier: 'main', enabled: true }, { identifier: 'chatHistory', enabled: true }, { identifier: 'custom', enabled: true }] }],
+            api_key_custom: '[redacted]', extensions: { keep: { value: 1 } },
+        };
+        fs.writeFileSync(path.join(directories.openAI_Settings, 'Loaded.json'), JSON.stringify(preset));
+        const before = await request('/presets/chat-completion/Loaded');
+        const settingsBefore = fs.readFileSync(path.join(root, 'settings.json'));
+        const result = await request('/presets/chat-completion/Loaded/prompts', 'POST', { expectedRevision: before.body.revision, operations: [
+            { op: 'edit', identifier: 'main', content: 'Edited named instruction' },
+            { op: 'remove', identifier: 'custom' },
+        ] });
+        expect(result.status).toBe(200);
+        const saved = JSON.parse(fs.readFileSync(path.join(directories.openAI_Settings, 'Loaded.json'), 'utf8'));
+        expect(saved.prompts).toEqual([{ identifier: 'main', name: 'Main', role: 'system', content: 'Edited named instruction', system_prompt: true, marker: false, future_native: { retained: true } }, { identifier: 'chatHistory', marker: true, system_prompt: true }]);
+        expect(saved.prompt_order).toEqual([{ character_id: 100001, order: [{ identifier: 'main', enabled: true }, { identifier: 'chatHistory', enabled: true }] }]);
+        expect(saved.temperature).toBe(0.2);
+        expect(saved.api_key_custom).toBe('[redacted]');
+        expect(saved.extensions).toEqual({ keep: { value: 1 } });
+        expect(fs.readFileSync(path.join(root, 'settings.json'))).toEqual(settingsBefore);
+
+        expect((await request('/presets/chat-completion/Loaded/prompts', 'POST', { expectedRevision: before.body.revision, operations: [{ op: 'edit', identifier: 'main', content: 'Stale' }] })).status).toBe(409);
+        expect((await request('/presets/chat-completion/Loaded/prompts', 'POST', { expectedRevision: (await request('/presets/chat-completion/Loaded')).body.revision, operations: [{ op: 'remove', identifier: 'chatHistory' }] })).status).toBe(400);
+    });
+    test.each(['in_use', 'Loaded'])('rejects invalid prompt editor requests for %s without changing disk', async name => {
+        const before = await request('/presets/chat-completion/' + name);
+        const settingsBefore = fs.readFileSync(path.join(root, 'settings.json'));
+        for (const body of [
+            { operations: [{ op: 'edit', identifier: 'main', content: 'x' }] },
+            { expectedRevision: before.body.revision, operations: [] },
+            { expectedRevision: before.body.revision, operations: [{ op: 'edit', identifier: 'main', content: 'x' }], extra: 1 },
+            { expectedRevision: before.body.revision, operations: [{ op: 'edit', identifier: 'missing', content: 'x' }] },
+            { expectedRevision: before.body.revision, operations: [{ op: 'add', name: 'X', role: 'tool' }] },
+        ]) expect([400, 409]).toContain((await request('/presets/chat-completion/' + name + '/prompts', 'POST', body)).status);
+        expect(fs.readFileSync(path.join(root, 'settings.json'))).toEqual(settingsBefore);
+    });
+});
+
+async function workerRequest() {
+    const response = await request('/preset-settings/chat-completion');
+    return response.body;
+}

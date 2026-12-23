@@ -568,8 +568,8 @@ export async function init(){
                         const mutationRequest = requests.findLast(item => item.body?.requestId === body.requestId && item.route.endsWith('/browser/requests'));
                         if (mutationRequest) mutationRequest.response = body.operation.startsWith('regex.') ? result : reply;
                     }
-                    if (body.operation === 'media.display' || body.operation === 'messages.visibility' || body.operation === 'messages.file.delete' || body.operation === 'messages.media.unlink' || body.operation === 'slash.poll') {
-                        const mutationRequest = requests.findLast(item => (item.body?.operation === 'media.display' || item.body?.operation === 'messages.visibility' || item.body?.operation === 'messages.file.delete' || item.body?.operation === 'messages.media.unlink') && item.body.args.invocationId === body.args.invocationId);
+                    if (body.operation === 'media.display' || body.operation === 'media.caption' || body.operation === 'messages.visibility' || body.operation === 'messages.file.delete' || body.operation === 'messages.media.unlink' || body.operation === 'slash.poll') {
+                        const mutationRequest = requests.findLast(item => (item.body?.operation === 'media.display' || item.body?.operation === 'media.caption' || item.body?.operation === 'messages.visibility' || item.body?.operation === 'messages.file.delete' || item.body?.operation === 'messages.media.unlink') && item.body.args.invocationId === body.args.invocationId);
                         if (mutationRequest && reply?.state === 'done') mutationRequest.response = reply;
                     }
                     if ((body.operation?.startsWith('generation.') || body.operation?.startsWith('slash.')) && !['generation.poll', 'slash.poll'].includes(body.operation) || ['generation.poll', 'slash.poll'].includes(body.operation) && reply?.state !== 'pending') recordBrowserLog('Managed bridge ' + JSON.stringify({ time: Date.now(), operation: body.operation, invocationId: body.args?.invocationId, taskId: body.args?.taskId, state: reply?.state, event: reply?.event, callbackId: reply?.callbackId }));
@@ -14758,6 +14758,161 @@ export async function init(){
             expect(fs.readFileSync(otherFile)).toEqual(otherTranscript); expect(fs.readdirSync(directories.files)).toEqual([]);
             expect(fs.readdirSync(directories.userImages).sort()).toEqual(['display-first.png', 'display-second.png']);
             for (const name of ['display-first.png', 'display-second.png']) expect(fs.readFileSync(path.join(directories.userImages, name))).toEqual(png);
+            const settingsAfter = readSettings(directories);
+            expect(settingsAfter.oai_settings).toEqual(settingsBefore.oai_settings); expect(settingsAfter.power_user).toEqual(settingsBefore.power_user);
+            expect(violations).toEqual([]); expect(errors).toEqual([]);
+        } finally {
+            intercept.mockRestore(); listeners.delete('Network.requestWillBeSent');
+            await evaluate("[...document.querySelectorAll('button')].find(el => el.textContent.trim() === 'Overview')?.click()");
+        }
+    }, 90000);
+
+    (process.env.JS_SLASH_RUNNER_DIR ? test : test.skip)('persists actual source image caption editing once per fresh browser review', async () => {
+        const id = 'browser-source-media-caption';
+        const directories = Object.fromEntries(Object.entries(USER_DIRECTORY_TEMPLATE).map(([key, value]) => [key, path.join(profile, id, value)]));
+        for (const directory of Object.values(directories)) fs.mkdirSync(directory, { recursive: true });
+        directories.extensions = path.dirname(path.resolve(process.env.JS_SLASH_RUNNER_DIR));
+        const content = `
+            const context = parent.SillyTavern.getContext(), row = parent.document.querySelector('#chat > .mes[mesid="0"]');
+            let swiped = 0;
+            context.eventSource.on(context.eventTypes.IMAGE_SWIPED, () => { row.dataset.sourceCaptionSwiped = String(++swiped); });
+            const deadline = Date.now() + 5000;
+            while (Date.now() < deadline && (![...row.querySelectorAll('.mes_img')].length || [...row.querySelectorAll('.mes_img')].some(image => !image.naturalWidth))) await new Promise(resolve => setTimeout(resolve, 20));
+            const images = [...row.querySelectorAll('.mes_img')], captions = [...row.querySelectorAll('.mes_img_caption')];
+            const proof = document.createElement('pre'); proof.id = 'source-media-caption-proof';
+            proof.textContent = JSON.stringify({ titles: images.map(image => image.title), captions: captions.map(button => ({
+                visible: !button.hidden && parent.getComputedStyle(button).display !== 'none', ariaDisabled: button.getAttribute('aria-disabled'), role: button.getAttribute('role'), tabIndex: button.tabIndex })),
+                canonicalFrozen: Object.isFrozen(context.chat[0]) && Object.values(Object.getOwnPropertyDescriptors(context.chat[0].extra)).every(descriptor => descriptor.writable === false), swiped });
+            document.body.append(proof);
+        `;
+        writeSettings(directories, { main_api: 'openai', username: 'Owner', user_avatar: 'user-default.png',
+            oai_settings: { chat_completion_source: 'custom', custom_url: 'https://never-dispatched.invalid/v1', custom_model: 'test', preset_settings_openai: 'Browser preset' },
+            extension_settings: { tavern_helper: { script: { enabled: { global: true }, scripts: [{ type: 'script', id, name: 'Observe source caption', enabled: true, content }] } } },
+        });
+        fs.writeFileSync(path.join(directories.openAI_Settings, 'Browser preset.json'), JSON.stringify({ prompts: [], prompt_order: [] }));
+        const nativeSession = { handle: id, directories, settings: readSettings(directories), extensionSettings: {}, userName: 'Owner', characterAvatar: '' };
+        await saveCharacter(nativeSession, { characterId: 'ada', card: { name: 'Ada', first_mes: 'Caption body' } });
+        const png = fs.readFileSync(path.join(serverDirectory, 'default/content/companion-user.png'));
+        fs.writeFileSync(path.join(directories.userImages, 'caption-first.png'), png);
+        createChat(nativeSession, 'ada', 'conversation', 'Caption body', 'Ada');
+        const file = resolveChatPath(nativeSession, 'ada', 'conversation');
+        const originalRows = fs.readFileSync(file, 'utf8').trimEnd().split('\n').map(JSON.parse);
+        originalRows[0].chat_metadata.captionOpaque = { keep: 'header opaque' };
+        Object.assign(originalRows[1], { opaque: { keep: 'row opaque' }, extra: { media_index: 0, vendor: { keep: 'extra opaque' },
+            media: [{ type: 'image', url: '/user/images/caption-first.png', title: 'Original source caption', vendor: { keep: 1 } }] } });
+        originalRows.push({ name: 'Owner', is_user: true, mes: 'Unchanged physical row', extra: { opaque: true } });
+        const headerLine = '  ' + JSON.stringify(originalRows[0]) + ' ', untouchedLine = ' ' + JSON.stringify(originalRows[2]) + '  ';
+        fs.writeFileSync(file, headerLine + '\r\n\n' + JSON.stringify(originalRows[1]) + '\r\n' + untouchedLine + '\r\n');
+        createChat(nativeSession, 'ada', 'untouched', 'Unselected transcript', 'Ada');
+        const otherFile = resolveChatPath(nativeSession, 'ada', 'untouched'), otherTranscript = fs.readFileSync(otherFile);
+        const originalTranscript = fs.readFileSync(file), settingsBefore = readSettings(directories), requestStart = requests.length, generationStart = generationPosts;
+        const outbound = [];
+        listeners.set('Network.requestWillBeSent', event => { if (/^https?:/.test(event.request.url) && !event.request.url.startsWith(`http://127.0.0.1:${port}/`)) outbound.push(event.request.url); });
+        const rename = fs.renameSync; let publications = 0;
+        const intercept = jest.spyOn(fs, 'renameSync').mockImplementation((source, destination) => {
+            if (destination === file) publications++;
+            return rename(source, destination);
+        });
+        browserSession = nativeSession;
+        try {
+            await evaluate("[...document.querySelectorAll('button')].find(el => el.textContent.trim() === 'Overview')?.click()");
+            await waitFor("document.querySelector('[role=dialog]') || [...document.querySelectorAll('button')].some(el => el.textContent.trim() === 'Tavern Helper data')");
+            if (await evaluate("!!document.querySelector('[role=dialog]')")) {
+                await input('.connect-modal input', `http://127.0.0.1:${port}`); await click('Verify & connect'); await waitFor("!document.querySelector('[role=dialog]')");
+            }
+            await click('Tavern Helper data');
+            await waitFor("document.querySelector('select[aria-label=\"Runtime conversation target\"] option[value=\"character:ada\"]')");
+            await input('select[aria-label="Runtime preset"]', ''); await input('select[aria-label="Runtime conversation target"]', 'character:ada');
+            await waitFor("[...document.querySelector('select[aria-label=\"Runtime conversation\"]').options].some(option => option.value === 'conversation')");
+            await input('select[aria-label="Runtime conversation"]', 'conversation'); await input('select[aria-label="Execution mode"]', 'browser');
+            const approveAndStart = async () => {
+                await click('Inspect browser code');
+                await waitFor("document.querySelector('[aria-label=\"Browser script runtime\"][aria-busy=\"false\"]')?.textContent.includes('Plan SHA-256')");
+                for (const label of ['Allow account data', 'Allow outbound browser networking', 'I inspected']) await evaluate(`(() => { const field = [...document.querySelectorAll('[aria-label="Browser script runtime"] label')].find(el => el.textContent.includes(${JSON.stringify(label)})).querySelector('input'); if (!field.checked) field.click(); })()`);
+                for (const label of ['account files', 'Allow managed generation', 'Allow browser downloads']) expect(await evaluate(`[...document.querySelectorAll('[aria-label="Browser script runtime"] label')].find(el => el.textContent.includes(${JSON.stringify(label)})).querySelector('input').checked`)).toBe(false);
+                await click('Approve exact browser code'); await waitFor("document.body.innerText.includes('Approval does not start execution.')");
+                await click('Start approved browser runtime'); await waitFor("document.querySelector('iframe.extension-ui-frame')");
+                await evaluate("document.querySelector('iframe.extension-ui-frame').scrollIntoView({ block: 'center', behavior: 'instant' })");
+            };
+            const sourceProof = async () => {
+                const contexts = new Map(), deadline = Date.now() + 20000;
+                let sourceContext, proof;
+                while (Date.now() < deadline && (!proof || !sourceContext)) {
+                    const { frameTree } = await send('Page.getFrameTree'), frames = [...(frameTree.childFrames ?? [])];
+                    while (frames.length) {
+                        const frame = frames.shift(); frames.push(...(frame.childFrames ?? []));
+                        let contextId = contexts.get(frame.frame.id);
+                        if (!contextId) { ({ executionContextId: contextId } = await send('Page.createIsolatedWorld', { frameId: frame.frame.id, worldName: 'source-media-caption-inspector' })); contexts.set(frame.frame.id, contextId); }
+                        const result = await send('Runtime.evaluate', { expression: "document.querySelector('#source-media-caption-proof')?.textContent", contextId, returnByValue: true });
+                        if (result.result?.value) proof = JSON.parse(result.result.value);
+                        const row = await send('Runtime.evaluate', { expression: "!!document.querySelector('#chat > .mes[mesid=\"0\"] .mes_media_container')", contextId, returnByValue: true });
+                        if (row.result?.value) sourceContext = contextId;
+                    }
+                    if (!proof || !sourceContext) await delay(50);
+                }
+                if (!proof || !sourceContext) return browserFailure('Actual source media caption did not render its owned persisted message');
+                return { proof, sourceContext };
+            };
+            const clickSource = async (selector, contextId) => {
+                await send('Page.bringToFront');
+                await send('Runtime.evaluate', { expression: `document.querySelector(${JSON.stringify(selector)}).scrollIntoView({ block: 'center', behavior: 'instant' })`, contextId });
+                const target = await send('Runtime.evaluate', { expression: `document.querySelector(${JSON.stringify(selector)})`, contextId });
+                const { quads } = await send('DOM.getContentQuads', { objectId: target.result.objectId });
+                await send('Runtime.releaseObject', { objectId: target.result.objectId }); expect(quads.length).toBeGreaterThan(0);
+                const q = quads[0], x = (q[0] + q[2] + q[4] + q[6]) / 4, y = (q[1] + q[3] + q[5] + q[7]) / 4;
+                await send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
+                await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
+            };
+            await approveAndStart();
+            let current = await sourceProof();
+            expect(current.proof.titles).toEqual(['Original source caption']);
+            expect(current.proof.captions).toEqual([{ visible: true, ariaDisabled: null, role: 'button', tabIndex: 0 }]);
+            expect(current.proof.canonicalFrozen).toBe(true); expect(current.proof.swiped).toBe(0);
+            expect(fs.readFileSync(file)).toEqual(originalTranscript); expect(publications).toBe(0);
+            const clickAndType = async (text, contextId) => {
+                await clickSource('#chat > .mes[mesid="0"] .mes_img_caption', contextId);
+                const inputHandle = await send('Runtime.evaluate', { expression: "document.querySelector('.popup-input') ?? document.querySelector('.popup textarea')", contextId });
+                expect(inputHandle.result?.objectId).toBeTruthy();
+                const value = JSON.stringify(text);
+                await send('Runtime.callFunctionOn', { objectId: inputHandle.result.objectId, functionDeclaration: `function(value) { this.value = value; this.dispatchEvent(new Event('input', { bubbles: true })); }`, arguments: [{ value: text }] });
+                await send('Runtime.releaseObject', { objectId: inputHandle.result.objectId });
+                const ok = await send('Runtime.evaluate', { expression: "document.querySelector('.popup [data-result=\"1\"]') ?? document.querySelector('.popup .result-control[data-result=\"1\"]')", contextId });
+                expect(ok.result?.objectId).toBeTruthy();
+                const quadsInfo = await send('DOM.getBoxModel', { objectId: ok.result.objectId }).catch(() => null);
+                await send('Runtime.releaseObject', { objectId: ok.result.objectId });
+                const box = quadsInfo?.model?.border;
+                expect(box).toBeTruthy();
+                const x = (box[0] + box[2] + box[4] + box[6]) / 4, y = (box[1] + box[3] + box[5] + box[7]) / 4;
+                await send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
+                await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
+            };
+            const caption = 'New source caption <b>{{user}}</b>';
+            await clickAndType(caption, current.sourceContext);
+            await waitFor("document.querySelector('[aria-label=\"Browser script runtime\"] [role=alert]')?.textContent.includes('was saved and requires a fresh review')");
+            await waitFor("document.querySelector('[aria-label=\"Browser script runtime\"] [role=status]')?.textContent.includes('stopped')");
+            expect(await evaluate("document.querySelectorAll('iframe.extension-ui-frame').length")).toBe(0);
+            const expectedRow = structuredClone(originalRows[1]); expectedRow.extra.media[0].title = caption;
+            expect(fs.readFileSync(file, 'utf8')).toBe(headerLine + '\r\n\n' + JSON.stringify(expectedRow) + '\r\n' + untouchedLine + '\r\n');
+            expect(publications).toBe(1);
+            const captionRequests = requests.slice(requestStart).filter(item => item.body?.operation === 'media.caption');
+            expect(captionRequests).toHaveLength(1);
+            expect(captionRequests[0].body.args).toEqual({ invocationId: expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i), messageId: 0, mediaIndex: 0, caption });
+            expect(captionRequests[0].response).toMatchObject({ state: 'done', result: caption, requiresReview: true });
+            const savedTranscript = fs.readFileSync(file);
+            await approveAndStart(); current = await sourceProof();
+            expect(current.proof.titles).toEqual([caption]);
+            expect(current.proof.canonicalFrozen).toBe(true); expect(current.proof.swiped).toBe(0);
+            expect(fs.readFileSync(file)).toEqual(savedTranscript); expect(publications).toBe(1);
+            await click('Destroy browser realm'); await waitFor("document.querySelectorAll('iframe.extension-ui-frame').length === 0");
+            const scoped = requests.slice(requestStart);
+            expect(scoped.filter(item => item.route.endsWith('/browser/start'))).toHaveLength(2);
+            expect(scoped.filter(item => item.body?.operation === 'media.navigate')).toEqual([]);
+            expect(scoped.filter(item => item.route.endsWith('/browser/requests') && /^(generation\.|files\.(upload|delete))/.test(item.body.operation))).toEqual([]);
+            expect(scoped.filter(item => item.method !== 'GET' && /\/generations(?:\/|$)/.test(item.route))).toEqual([]);
+            expect(generationPosts).toBe(generationStart); expect(outbound).toEqual([]);
+            expect(fs.readFileSync(otherFile)).toEqual(otherTranscript); expect(fs.readdirSync(directories.files)).toEqual([]);
+            expect(fs.readdirSync(directories.userImages).sort()).toEqual(['caption-first.png']);
+            expect(fs.readFileSync(path.join(directories.userImages, 'caption-first.png'))).toEqual(png);
             const settingsAfter = readSettings(directories);
             expect(settingsAfter.oai_settings).toEqual(settingsBefore.oai_settings); expect(settingsAfter.power_user).toEqual(settingsBefore.power_user);
             expect(violations).toEqual([]); expect(errors).toEqual([]);

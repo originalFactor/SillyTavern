@@ -2901,14 +2901,21 @@ describe('upstream extension runtime semantics', () => {
 });
 
 describe('additional upstream modules', () => {
-    test('exposes Author note metadata and skips floating prompts only when no chat is bound', () => {
-        const note = compatibility()['/scripts/authors-note.js'];
+    test('exposes Author note metadata and skips floating prompts only when no chat is bound', async () => {
+        const requests = [];
+        const note = compatibility((operation) => { requests.push(operation); return Promise.reject(Error('upstream Author note initialization failed')); })['/scripts/authors-note.js'];
         expect(note.NOTE_MODULE_NAME).toBe('2_floating_prompt');
         expect(note.metadata_keys).toEqual({ prompt: 'note_prompt', interval: 'note_interval', depth: 'note_depth', position: 'note_position', role: 'note_role' });
         expect(note.shouldWIAddPrompt).toBe(false);
         expect(note.setFloatingPrompt()).toBeUndefined();
         expect(note.shouldWIAddPrompt).toBe(false);
-        expect(() => note.initAuthorsNote()).toThrow('upstream Author');
+        const logged = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+        try {
+            expect(() => note.initAuthorsNote()).not.toThrow();
+            await expect(note.initAuthorsNote()).resolves.toBeUndefined();
+            expect(requests).toEqual(['authorsNote.init']);
+            expect(logged).toHaveBeenCalledWith("Author's Note initialization failed: upstream Author note initialization failed");
+        } finally { logged.mockRestore(); }
         for (const context of [{ characterId: 0 }, { groupId: 'team' }]) {
             expect(() => compatibility(undefined, { getContext: () => context })['/scripts/authors-note.js'].setFloatingPrompt()).toThrow('chat-bound');
         }

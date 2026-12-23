@@ -2365,6 +2365,24 @@ without conversion. No remote font/CMap URL or upstream static library route is
 provided. Office conversion still requires an unimplemented server-plugin bridge.
 `browser-v199` requires fresh exact-code approval.
 
+Approved data-enabled source browsers also persist `.mes_img_caption` title
+editing through the private durable `media.caption` operation. It takes exactly
+`{invocationId,messageId,mediaIndex,caption}`: a UUID, a nonnegative safe integer
+0-based message index into the selected chat, a nonnegative safe integer index
+into that row's raw `extra.media` array and bounded UTF-8 caption text (at most
+4,096 bytes, stored verbatim with no HTML or macro evaluation). The caption is
+written to the selected raw media entry's `title`; every other media entry,
+message, header, opaque field and file is preserved. The completed receipt
+returns the exact caption string and, after a real change, `requiresReview:true`
+while destroying the old realm; an unchanged caption returns without a save or
+review. The source caption control stays disabled unless the host provides this
+admitted callback, and it renders the verified receipt. The same owner,
+generation/admission, transcript-CAS, shared-chat and durable no-replay fences
+apply. The pinned JS-Slash-Runner 4.12.2 package defines no callable caption
+provider or Stable Diffusion/image-generation API, so no `media.generate`
+operation exists; local caption editing does not invoke a provider.
+`browser-v213` requires fresh exact-code approval.
+
 ### Source Tavern files
 
 The native helpers and actual installed browser Helper use the source file
@@ -9151,6 +9169,10 @@ closed, not as missing names. URL/key resolution feeds the existing private
 admission snapshot before async filters: later catalog edits or deletion do not
 change a captured connection, and the stored key never enters helper events or
 generation journals. Browser proxy arrays are not automatically imported.
+
+### Prompt editor operations
+
+`POST /api/v1/prompt-manager/operations` takes exactly `{expectedRevision, operations}` for the active Prompt Manager document and applies a bounded nonempty array (at most 256) of `edit`, `add`, `remove`, `reorder` or `toggle` operations through the same revision-checked write as `PUT /api/v1/prompt-manager`. Unknown operations or fields, unknown identifiers, marker removal, duplicate identifiers and out-of-range values reject with `400`/`409` before any write; prompt identity classification fields (`marker`, `system_prompt`, `forbid_overrides`) and opaque prompt/order fields are preserved, and provider settings are untouched. `POST /api/v1/presets/chat-completion/{name}/prompts` takes the same body for the active (`in_use`, revision from the active Helper preset) or a named Chat Completion preset (file revision) and routes through the existing active-patch / source-preset save path so private leaves, unknown fields, aliases, other character prompt orders and connection consent rules stay enforced; the response stays redacted. These replace only prompt fields; full Prompt Manager preset UI and `features.promptManagerPresets` remain unchanged.
 
 ### Active preset updates
 

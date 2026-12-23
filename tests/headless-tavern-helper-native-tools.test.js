@@ -187,7 +187,13 @@ describe('explicit native helper function tool execution', () => {
         expect(tools.bind(owner()).ToolManager.isToolCallingSupported()).toBe(true);
     });
 
-    test.each(['claude', 'makersuite', 'vertexai', 'perplexity', 'mistralai', 'groq', 'cohere'])('does not advertise native tool calling for unsupported source format %s', source => {
+    test.each(['claude', 'makersuite', 'vertexai', 'mistralai', 'groq', 'cohere', 'ai21', 'moonshot'])('advertises native tool calling for supported source capability %s', source => {
+        const settings = { chat_completion_source: source, function_calling: true, custom_prompt_post_processing: '', [`${source}_model`]: 'test' };
+        const tools = new NativeHelperFunctionTools(() => ({ mainApi: 'openai', settings, model: 'test' }));
+        expect(tools.bind(owner()).ToolManager.isToolCallingSupported()).toBe(true);
+    });
+
+    test.each(['perplexity', 'unknown-source'])('does not advertise native tool calling for unsupported source format %s', source => {
         const settings = { chat_completion_source: source, function_calling: true, custom_prompt_post_processing: '', [`${source}_model`]: 'test' };
         const tools = new NativeHelperFunctionTools(() => ({ mainApi: 'openai', settings, model: 'test' }));
         expect(tools.bind(owner()).ToolManager.isToolCallingSupported()).toBe(false);
@@ -216,6 +222,17 @@ describe('explicit native helper function tool execution', () => {
         expect(() => source.ToolManager.hasToolCalls({ content: [{ type: 'tool_use' }] })).toThrow();
         expect(() => source.ToolManager.isStealthTool('lookup')).toThrow();
         expect(action).not.toHaveBeenCalled(); expect(shouldRegister).not.toHaveBeenCalled();
+    });
+
+    test('native ToolManager RECURSE_LIMIT assignment is validated process-local state and owner-fenced', () => {
+        expect(source.ToolManager.RECURSE_LIMIT).toBe(5);
+        source.ToolManager.RECURSE_LIMIT = 9;
+        expect(source.ToolManager.RECURSE_LIMIT).toBe(9);
+        for (const invalid of [0, 51, 2.5, '#5', null, NaN]) expect(() => { source.ToolManager.RECURSE_LIMIT = invalid; }).toThrow('1..50');
+        expect(source.ToolManager.RECURSE_LIMIT).toBe(9);
+        sourceOwner.dispose();
+        expect(() => source.ToolManager.RECURSE_LIMIT).toThrow();
+        expect(() => { source.ToolManager.RECURSE_LIMIT = 6; }).toThrow();
     });
 
     test('standalone source ToolManager formatting cannot borrow an approved callback generation lease', async () => {

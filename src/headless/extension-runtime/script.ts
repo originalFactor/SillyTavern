@@ -1624,6 +1624,7 @@ export function installExtensionScript(w: any, host: any) {
                 liveChatEnabled: host.liveChatEnabled === true,
                 filesEnabled: host.filesEnabled === true,
                 unlinkMessageMedia: host.unlinkMessageMedia,
+                setMediaCaption: host.setMediaCaption,
                 fileAttachments: host.fileAttachments,
                 isManagedBrowserActive: host.isManagedBrowserActive,
                 removeMessageFile: host.removeMessageFile,
@@ -1699,6 +1700,11 @@ export function installExtensionScript(w: any, host: any) {
                 display: typeof host.setMediaDisplay === 'function' ? async (_element: HTMLElement, display: 'list' | 'gallery') => {
                     assertOwner();
                     return host.setMediaDisplay(messageId, display);
+                } : undefined,
+                caption: typeof host.setMediaCaption === 'function' ? async (targetMessageId: number, mediaIndex: number, caption: string) => {
+                    assertOwner();
+                    if (targetMessageId !== messageId) throw Error('Source caption media identity changed. Do not replay it.');
+                    return host.setMediaCaption(messageId, mediaIndex, caption);
                 } : undefined,
                 removeFile: typeof host.removeMessageFile === 'function' && host.liveChatEnabled === true ? (candidate: DisplayMessage, fileIndex: number, isCurrent: () => boolean, onContinued: (result: { remaining: number; deleted: boolean; url: string }) => unknown | Promise<unknown>) => {
                     assertOwner();

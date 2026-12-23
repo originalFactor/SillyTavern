@@ -241,11 +241,21 @@ export function installServerExtensionHost(payload: { bundle: ExtensionBundle; s
     };
     const retireDirectTools = () => {
         functionToolsStopped = true;
+        functionTools?.resetRecurseLimit?.();
         for (const toast of directToolToasts) toast.remove();
         directToolToasts.clear();
     };
     w.addEventListener('pagehide', retireDirectTools, { once: true });
     w.addEventListener('freeze', retireDirectTools, { once: true });
+    const functionToolErrorRecord = (error: unknown): { name: unknown; message: unknown } => {
+        if (error instanceof Error) return { name: error.cause ?? error.name, message: error.message };
+        if (error && typeof error === 'object') {
+            const name = 'cause' in error && error.cause !== undefined ? error.cause : 'name' in error ? error.name : undefined;
+            const message = 'message' in error ? error.message : undefined;
+            if (message !== undefined || name !== undefined) return { name, message };
+        }
+        return { name: undefined, message: String(error) };
+    };
     const showFunctionToolErrors = (errors: { name: unknown; message: unknown }[]) => {
         assertDirectToolsActive();
         const details = clean(errors.map(error => utils.escapeHtml(`${error.name}: ${error.message}`)).join('<br>'));
@@ -287,7 +297,8 @@ export function installServerExtensionHost(payload: { bundle: ExtensionBundle; s
     context.unregisterFunctionTool = (name: unknown) => { assertDirectToolsActive(); if (!functionTools) return unsupported('function tool registration'); functionTools.unregister(name); };
     let installToolSlashCommands: (() => void) | undefined;
     if (functionTools) context.ToolManager = Object.freeze({
-        get RECURSE_LIMIT() { return functionTools.RECURSE_LIMIT; },
+        get RECURSE_LIMIT() { assertDirectToolsActive(); return functionTools.RECURSE_LIMIT; },
+        set RECURSE_LIMIT(value: number) { assertDirectToolsActive(); functionTools.setRecurseLimit(value); },
         initToolSlashCommands: () => {
             assertDirectToolsActive();
             if (payload.browserContext !== true || payload.dataEnabled !== true || managedSlash?.isActive() !== true) return unsupported('ToolManager.initToolSlashCommands (approved managed browser invocation is not active)');
@@ -330,7 +341,8 @@ export function installServerExtensionHost(payload: { bundle: ExtensionBundle; s
         },
         showToolCallError: (errors: Error[]) => {
             assertDirectToolsActive();
-            showFunctionToolErrors(errors.map(error => ({ name: error.cause, message: error.message })));
+            if (!Array.isArray(errors)) throw new TypeError('Tool errors must be an array.');
+            showFunctionToolErrors(errors.map(error => functionToolErrorRecord(error)));
         },
     });
     if (context.ToolManager) {
@@ -1005,6 +1017,8 @@ export function installServerExtensionHost(payload: { bundle: ExtensionBundle; s
             ? managedSlash.navigateMedia(messageId, message, direction) : unsupported('media navigation (approved managed browser context is not bound)') : undefined,
         setMediaDisplay: browserData ? (messageId: number, display: 'list' | 'gallery') => managedSlash
             ? managedSlash.setMediaDisplay(messageId, display) : unsupported('media display (approved managed browser context is not bound)') : undefined,
+        setMediaCaption: browserData ? (messageId: number, mediaIndex: number, caption: string) => managedSlash
+            ? managedSlash.setMediaCaption(messageId, mediaIndex, caption) : unsupported('media caption (approved managed browser context is not bound)') : undefined,
         truncateMessages: browserData ? (index: number, length: number, saved?: (revision: string) => Promise<void>) => managedSlash
             ? managedSlash.truncateMessages(index, length, saved) : unsupported('message deletion (approved managed browser context is not bound)') : undefined,
         setMessageVisibility: browserData ? (messageIds: number[], hidden: boolean, onSaved?: (revision: string) => void, signal?: AbortSignal) => managedSlash
