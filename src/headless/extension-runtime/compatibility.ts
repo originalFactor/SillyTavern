@@ -1779,7 +1779,9 @@ export function installExtensionCompatibility(w: any, host: any) {
     ];
     const commonEnumsModule = { enumIcons, commonEnumProviders, commonEnumMatchProviders: { folderEnum: (input: string, check: string, { trueOnEmpty = true } = {}) => !check ? false : !input ? trueOnEmpty : input.toLowerCase().startsWith(check.toLowerCase()) || check.toLowerCase().startsWith(input.toLowerCase()) } };
     Object.defineProperty(commonEnumsModule, 'initialize', { value: async () => {
-        const [groups, settings] = await Promise.all([host.request('groups.snapshot', {}), host.request('enums.snapshot', {})]);
+        // Keep startup within the parent's four-resource concurrency limit.
+        const groups = await host.request('groups.snapshot', {});
+        const settings = await host.request('enums.snapshot', {});
         for (const group of groups) {
             Object.freeze(group.members);
             if (group.chats) Object.freeze(group.chats);

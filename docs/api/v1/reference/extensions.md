@@ -24,12 +24,12 @@ Capabilities/tokens never enter the guest VM or projection iframe.
 ### Typed client-operation IPC
 
 Server-initiated page operations use a versioned, allowlisted envelope. The
-current catalog contains `initAuthorsNote`, `printMessages`, and
-`setSendButtonsEnabled`. Each `client-request` includes `version: 1`,
+current catalog contains `initAuthorsNote`, `printMessages`,
+`reloadCurrentChat`, and `setSendButtonsEnabled`. Each `client-request` includes `version: 1`,
 `operationId`, monotonic `sequence`, `ownerId`, `executionId`, `surfaceEpoch`,
 `grantRevision`, a bounded `deadlineMs`, and the selected conversation when
-required. `payload` is operation-specific; `setSendButtonsEnabled` accepts only
-`{ enabled: boolean }`.
+required. `payload` is operation-specific; `reloadCurrentChat` requires an empty
+payload and `setSendButtonsEnabled` accepts only `{ enabled: boolean }`.
 
 The client replies with `type: operation-receipt`, repeating the exact operation
 identity and returning one terminal status: `applied`, `rejected`, `stale`,
@@ -37,8 +37,10 @@ identity and returning one terminal status: `applied`, `rejected`, `stale`,
 validation. Unknown, duplicate, malformed, out-of-order, foreign-owner, or
 stale-epoch receipts are not retried and close the connection. Pending client
 operations are limited to 16; frames are limited to 2 MiB and observations to
-512 KiB. Disconnects abort pending operations. This catalog is an IPC foundation,
-not full source DOM or JS-Slash-Runner parity.
+512 KiB. Disconnects and client pagehide/freeze retire pending operations. The
+client reuses the exact terminal receipt for a duplicate operation identity
+without executing its callback again and rejects conflicting duplicates. This
+catalog is an IPC foundation, not full source DOM or JS-Slash-Runner parity.
 
 The host provides jQuery, Handlebars, DOMPurify, `SillyTavern.getContext[Async]`,
 `extensionSettings` / `extension_settings`, setting save helpers, template
@@ -326,6 +328,17 @@ Native paging still exposes older messages. The upstream SPA message DOM,
 configurable `chat_truncation`, media-load handlers and mutable chat globals are
 not implemented by this adapter. This is a native rendering binding, not full
 Tavern Helper or upstream frontend compatibility.
+
+The selected conversation also binds `reloadCurrentChat` to the parent-only
+`chat.reloadCurrentChat` resource. It accepts only empty arguments, waits for
+the client `reloadCurrentChat` IPC receipt after a fresh transcript redraw,
+then refreshes the complete chat snapshot and emits the source chat-change event.
+Unbound hosts reject without inspecting inputs; a second concurrent reload
+rejects until the first settles. The same in-process server office plugin bridge
+is exposed to extension resources as `office.probe` and `office.parse` for
+`utils.extractTextFromOffice`. The parse operation accepts the source base64
+data URL `{data}` payload or bare base64 and bounds decoded bytes and UTF-8
+output to 4 MiB.
 
 `/script.js` also exports async `saveChatConditional`, `saveMetadata` and
 `saveChat`. Context aliases use the same functions, except that

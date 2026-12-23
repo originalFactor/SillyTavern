@@ -17,6 +17,8 @@ import { readSettings } from '../dist/src/headless/session.js';
 import { restoreGenerations, persistGeneration, clearGenerations, createGeneration, getGeneration } from '../dist/src/headless/generation-store.js';
 import { setConfigFilePath } from '../dist/src/util.js';
 import { serverDirectory } from '../dist/src/server-directory.js';
+import { clearServerPluginRouters, registerServerPluginRouter } from '../dist/src/plugin-routes.js';
+import { parseOfficeServerPlugin, probeOfficeServerPlugin } from '../dist/src/headless/server-office-bridge.js';
 
 const ORIGINAL_ENV = { ...process.env };
 let root;
@@ -225,6 +227,40 @@ export async function afterGeneration(context) {
         const { prompt, effects } = await applyHeadlessHooks(session, await builtPrompt(), {});
         expect(prompt.messages.some(m => m.content === 'LOCAL-OK')).toBe(true);
         expect(effects.warnings).toHaveLength(0);
+    });
+});
+
+describe('in-process server plugin route bridge', () => {
+    test('probes and parses through the loaded office router and reports missing or failed routes', async () => {
+        clearServerPluginRouters();
+        try {
+            const base64 = Buffer.from('Hello').toString('base64');
+            const dataUrl = `data:application/pdf;base64,${base64}`;
+            await expect(probeOfficeServerPlugin()).resolves.toEqual({ ok: false });
+            await expect(parseOfficeServerPlugin(dataUrl)).resolves.toEqual({ ok: false });
+            const calls = [];
+            registerServerPluginRouter('office', (request, response, next) => {
+                calls.push([request.method, request.url, request.body]);
+                if (request.url === '/probe') return response.status(200).type('text/plain').send('ok');
+                if (request.url === '/parse') return response.status(200).type('text/plain').send('Office text');
+                next();
+            });
+            await expect(probeOfficeServerPlugin()).resolves.toEqual({ ok: true });
+            await expect(parseOfficeServerPlugin(dataUrl)).resolves.toEqual({ ok: true, text: 'Office text' });
+            await expect(parseOfficeServerPlugin(base64)).resolves.toEqual({ ok: true, text: 'Office text' });
+            expect(calls).toEqual([
+                ['POST', '/probe', {}],
+                ['POST', '/parse', { data: dataUrl }],
+                ['POST', '/parse', { data: `data:application/octet-stream;base64,${base64}` }],
+            ]);
+            await expect(parseOfficeServerPlugin('not base64')).rejects.toThrow('base64');
+            await expect(parseOfficeServerPlugin('data:application/pdf,abc')).rejects.toThrow('data URL');
+            registerServerPluginRouter('office', (_request, response) => response.status(500).type('text/plain').send('broken'));
+            await expect(probeOfficeServerPlugin()).resolves.toEqual({ ok: false });
+            await expect(parseOfficeServerPlugin(dataUrl)).resolves.toEqual({ ok: false });
+        } finally {
+            clearServerPluginRouters();
+        }
     });
 });
 

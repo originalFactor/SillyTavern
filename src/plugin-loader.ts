@@ -7,6 +7,8 @@ import { simpleGit as git, CheckRepoActions } from 'simple-git';
 import { sync as commandExistsSync } from 'command-exists';
 import { getConfigValue, color } from './util.js';
 import { configurePackagePluginRoot, isManagedPackage } from './headless/package-management.js';
+import { clearServerPluginRouters, registerServerPluginRouter } from './plugin-routes.js';
+export { invokeServerPluginRoute } from './plugin-routes.js';
 
 const enableServerPlugins = !!getConfigValue('enableServerPlugins', false, 'boolean');
 const enableServerPluginsAutoUpdate = !!getConfigValue('enableServerPluginsAutoUpdate', true, 'boolean');
@@ -85,7 +87,10 @@ export async function loadPlugins(app: import('express').Express, pluginsPath: s
         }
 
         // Call all plugin "exit" functions at once and wait for them to finish
-        return () => Promise.all(exitHooks.map(exitFn => exitFn()));
+        return async () => {
+            clearServerPluginRouters();
+            await Promise.all(exitHooks.map(exitFn => exitFn()));
+        };
     } catch (error) {
         console.error('Plugin loading failed.', error);
         return () => { };
@@ -223,6 +228,7 @@ async function initPlugin(app: import('express').Express, plugin: any, exitHooks
     // Add API routes to the app if the plugin registered any
     if (router.stack.length > 0) {
         app.use(`/api/plugins/${id}`, router);
+        registerServerPluginRouter(id, router);
     }
 
     const exit = plugin.exit || plugin.default?.exit;

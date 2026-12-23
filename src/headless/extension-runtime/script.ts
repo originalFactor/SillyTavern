@@ -36,6 +36,7 @@ export function installExtensionScript(w: any, host: any) {
     let nativeCharacterRefreshQueue: Promise<void> = Promise.resolve();
     let initialized = false;
     let sourceStream: { owner: string; from: number; restore: () => void } | undefined;
+    let serverReloading = false;
     let attachmentHook = false;
     let editingHook = false;
     let assertEditorSave: (() => void) | undefined;
@@ -729,6 +730,43 @@ export function installExtensionScript(w: any, host: any) {
     // Object.assign and eagerly invoke the native-state getters above.
     for (const [name, reason] of Object.entries(syncGuards)) result[name] = (..._args: any[]) => host.unsupported(`${name} (${reason})`);
     for (const [name, reason] of Object.entries(asyncGuards)) result[name] = async (..._args: any[]) => host.unsupported(`${name} (${reason})`);
+    if (!host.browserDataEnabled) {
+        result.reloadCurrentChat = async () => {
+            if (serverReloading) throw Error('A chat reload is already in progress.');
+            if (!chatSnapshot || !chatSnapshot.bound) return host.unsupported('reloadCurrentChat (complete native snapshot is not bound)');
+            const selection = snapshot, previous = chatSnapshot, generation = generationEpoch;
+            serverReloading = true;
+            try {
+                await host.request('chat.reloadCurrentChat', {});
+                if (previous !== chatSnapshot || selection !== snapshot || generation !== generationEpoch) throw Error('Chat changed during reload.');
+                const loaded: unknown = await host.request('chat.snapshot', {});
+                if (!loaded || typeof loaded !== 'object' || Array.isArray(loaded) || !('bound' in loaded) || typeof loaded.bound !== 'boolean'
+                    || !('chat' in loaded) || !Array.isArray(loaded.chat) || !('chatMetadata' in loaded) || !loaded.chatMetadata || typeof loaded.chatMetadata !== 'object' || Array.isArray(loaded.chatMetadata)) {
+                    throw Error('Invalid native chat snapshot after reload.');
+                }
+                if (previous !== chatSnapshot || selection !== snapshot || generation !== generationEpoch) throw Error('Chat changed during reload.');
+                transientChatEpoch++;
+                const next = freeze(loaded as typeof previous);
+                chatSnapshot = next;
+                extension_prompts = createPromptRegistry();
+                host.publish?.('/script.js', 'chat', next.chat);
+                host.publish?.('/script.js', 'chat_metadata', chatMetadataView ?? next.chatMetadata);
+                host.publish?.('/script.js', 'extension_prompts', extension_prompts);
+                await host.eventSource.emit(host.events.CHAT_CHANGED, selection?.chatId);
+                if (chatSnapshot !== next) throw Error('Chat changed during reload.');
+                if (selection && selection.characterId !== undefined && !selection.groupId) {
+                    if (next.chat.length === 1) {
+                        await host.eventSource.emit(host.events.MESSAGE_RECEIVED, 0, 'first_message');
+                        await host.eventSource.emit(host.events.CHARACTER_MESSAGE_RENDERED, 0, 'first_message');
+                    }
+                    void host.eventSource.emit(host.events.CHAT_LOADED, { detail: { id: selection.chatId, character: selection.characters[selection.characterId] } }).catch(host.diagnostic);
+                }
+                return undefined;
+            } finally {
+                serverReloading = false;
+            }
+        };
+    }
     Object.defineProperty(result, 'endSourceStream', { value: (owner: string) => {
         if (!sourceStream) return;
         if (sourceStream.owner !== owner) throw Error('Source stream draft belongs to another owner.');

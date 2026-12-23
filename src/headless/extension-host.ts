@@ -44,7 +44,8 @@ export type ExtensionBundle = {
 };
 
 // Serialized into the WASM guest. It must not close over parent/Node state.
-export function installServerExtensionHost(payload: { bundle: ExtensionBundle; settings: unknown; channel: string; readOnly: boolean; locale: string; events: Record<string, string>; hostModules: readonly string[]; startupModules: readonly string[]; presetSettingKeys: Record<string, string>; presetSettingControls?: typeof PRESET_SETTING_CONTROLS; generationState: ExtensionGenerationState; promptInjectionEnabled: boolean; networkEnabled?: boolean; browserGenerationEnabled?: boolean; browserSendEnabled?: boolean; liveChatEnabled?: boolean; personaAutoEnabled?: boolean; browserContext?: boolean; dataEnabled?: boolean; audioEnabled?: boolean; filesEnabled?: boolean; downloadsEnabled?: boolean; quickReplyCombined?: boolean; proxyPresetNames?: readonly string[] }, install: typeof installExtensionRuntime, compatibility: typeof installExtensionCompatibility, openai: typeof installExtensionOpenAI, presets: typeof installExtensionPresets, regex: typeof installExtensionRegex, script: typeof installExtensionScript, cleanupRuntime: typeof installExtensionCleanup, browserGeneration?: typeof installBrowserGeneration, browserPrompts?: typeof installBrowserPromptInjection, browserMacros?: typeof installBrowserMacros, browserDisplay?: typeof installBrowserDisplay, browserCharacter?: typeof installBrowserCharacter, browserSlash?: typeof installBrowserSlash, browserPresets?: typeof installBrowserPresets, browserPersonas?: typeof installBrowserPersonas, media?: typeof installExtensionMedia, browserFiles?: typeof installBrowserFiles, browserHistory?: typeof installBrowserHistory, browserChat?: typeof installBrowserChat, browserAudio?: typeof installBrowserAudio, browserWorldbook?: typeof installBrowserWorldbook, avatarZoom?: typeof installBrowserAvatarZoom, browserWorldInfo?: typeof installBrowserWorldInfo, worldInfoGraph?: typeof createWorldInfoGraphCodec, worldInfoTimedEffects?: typeof WorldInfoTimedEffects, uploadAttachments?: typeof uploadSourceTextAttachments, createFunctionTools?: typeof createNativeFunctionToolRegistry, dataBank?: typeof installBrowserDataBank, extractEpub?: typeof extractSourceEpub, extractPdf?: typeof extractSourcePdf) {
+export function installServerExtensionHost(payload: { bundle: ExtensionBundle; settings: unknown; channel: string; readOnly: boolean; locale: string; events: Record<string, string>; hostModules: readonly string[]; startupModules: readonly string[]; presetSettingKeys: Record<string, string>; presetSettingControls?: typeof PRESET_SETTING_CONTROLS; generationState: ExtensionGenerationState; promptInjectionEnabled: boolean; networkEnabled?: boolean; browserGenerationEnabled?: boolean; browserSendEnabled?: boolean; liveChatEnabled?: boolean; personaAutoEnabled?: boolean; browserContext?: boolean; dataEnabled?: boolean; audioEnabled?: boolean; filesEnabled?: boolean; downloadsEnabled?: boolean; quickReplyCombined?: boolean; proxyPresetNames?: readonly string[] }, install: typeof installExtensionRuntime, compatibility: typeof installExtensionCompatibility, openai: typeof installExtensionOpenAI, presets: typeof installExtensionPresets, regex: typeof installExtensionRegex, script: typeof installExtensionScript, cleanupRuntime: typeof installExtensionCleanup, browserGeneration?: typeof installBrowserGeneration, browserPrompts?: typeof installBrowserPromptInjection, browserMacros?: typeof installBrowserMacros, browserDisplay?: typeof installBrowserDisplay, browserCharacter?: typeof installBrowserCharacter, browserSlash?: typeof installBrowserSlash, browserPresets?: typeof installBrowserPresets, browserPersonas?: typeof installBrowserPersonas, media?: typeof installExtensionMedia, browserFiles?: typeof installBrowserFiles, browserHistory?: typeof installBrowserHistory, browserChat?: typeof installBrowserChat, browserAudio?: typeof installBrowserAudio, browserWorldbook?: typeof installBrowserWorldbook, avatarZoom?: typeof installBrowserAvatarZoom, browserWorldInfo?: typeof installBrowserWorldInfo, worldInfoGraph?: typeof createWorldInfoGraphCodec, worldInfoTimedEffects?: typeof WorldInfoTimedEffects, uploadAttachments?: typeof uploadSourceTextAttachments, createFunctionTools?: typeof createNativeFunctionToolRegistry, dataBank?: typeof installBrowserDataBank, extractEpub?: typeof
+extractSourceEpub, extractPdf?: typeof extractSourcePdf) {
     const { bundle, channel } = payload;
     const w = window as any;
     for (const [url, source] of Object.entries(bundle.frameLibraries ?? {})) w.__registerFrameLibrary(url, source);
@@ -897,16 +898,40 @@ export function installServerExtensionHost(payload: { bundle: ExtensionBundle; s
         'application/vnd.oasis.opendocument.text', 'application/vnd.oasis.opendocument.presentation', 'application/vnd.oasis.opendocument.spreadsheet']);
     const converterDocument = w.document;
     let convertersRetired = false;
+    const officeTypes = new Set([
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+        'application/vnd.oasis.opendocument.text', 'application/vnd.oasis.opendocument.presentation', 'application/vnd.oasis.opendocument.spreadsheet',
+    ]);
     const documentUtils = Object.assign(utils, {
         extractTextFromEpub: (file: Blob) => extractEpub ? extractEpub(w, file) : unsupported('extractTextFromEpub (bundled EPUB converter is not bound)'),
         extractTextFromPDF: (file: Blob) => extractPdf ? extractPdf(w, file) : unsupported('extractTextFromPDF (bundled PDF converter is not bound)'),
+        extractTextFromOffice: async (file: Blob) => {
+            const probe: unknown = await request('resource', { operation: 'office.probe', args: {} });
+            if (!probe || typeof probe !== 'object' || !('ok' in probe) || probe.ok !== true) throw Error('Importing Office documents requires a server plugin. Please refer to the documentation for more information.');
+            if (!file || typeof file.arrayBuffer !== 'function' || !Number.isSafeInteger(file.size) || file.size < 0 || file.size > 4 * 1024 * 1024) throw Error('Invalid Office document: input exceeds 4 MiB');
+            const bytes = new Uint8Array(await file.arrayBuffer());
+            if (bytes.length > 4 * 1024 * 1024) throw Error('Invalid Office document: input exceeds 4 MiB');
+            let binary = '';
+            for (let index = 0; index < bytes.length; index++) binary += String.fromCharCode(bytes[index]);
+            const type = typeof file.type === 'string' && file.type ? file.type : 'application/octet-stream';
+            const parsed: unknown = await request('resource', { operation: 'office.parse', args: { data: `data:${type};base64,${w.btoa(binary)}` } });
+            if (!parsed || typeof parsed !== 'object' || !('ok' in parsed) || parsed.ok !== true || !('text' in parsed) || typeof parsed.text !== 'string') throw Error('Failed to parse the Office document');
+            let text = parsed.text.replace(/\r/g, '').replace(/\t/g, ' ').replace(/\u00A0/g, ' ');
+            text = text.replace(/\n{4,}/g, '\n\n\n\n');
+            text = text.split('\n').map((line: string) => /^\s+$/.test(line) ? '' : line).join('\n');
+            return text.replace(/ {2,}/g, ' ').trim();
+        },
     });
     const assertConverterOwner = () => {
         if (convertersRetired || w.document !== converterDocument || converterDocument.defaultView !== w || managedSlash && !managedSlash.isActive()) unsupported('file converter (owning browser realm stopped or changed)');
     };
     const findConverter = (type: string) => {
-        const builtin = type === 'application/epub+zip' && extractEpub ? documentUtils.extractTextFromEpub
-            : type === 'application/pdf' && extractPdf ? documentUtils.extractTextFromPDF : undefined;
+        let builtin: ((file: Blob) => Promise<string>) | undefined;
+        if (type === 'application/epub+zip' && extractEpub) builtin = documentUtils.extractTextFromEpub;
+        else if (type === 'application/pdf' && extractPdf) builtin = documentUtils.extractTextFromPDF;
+        else if (officeTypes.has(type)) builtin = documentUtils.extractTextFromOffice;
         if (builtin) return async (file: File) => {
             assertConverterOwner();
             const text = await builtin(file);

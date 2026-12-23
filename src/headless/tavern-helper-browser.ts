@@ -55,6 +55,7 @@ import { changeBrowserAttachment, inspectBrowserAttachments, linkBrowserAttachme
 import { BROWSER_REGEX_OPERATIONS, createBrowserRegexService, type BrowserRegexService } from './tavern-helper-browser-regex.js';
 import { readBrowserAvatarUiSnapshot, saveBrowserAvatarUiGeometry, validateBrowserAvatarUiGeometry } from './tavern-helper-browser-avatar-ui.js';
 import { BROWSER_PERSONA_LIFECYCLE_OPERATIONS, createBrowserPersonaLifecycle } from './tavern-helper-browser-persona-lifecycle.js';
+import { BROWSER_OFFICE_OPERATIONS, parseOfficeServerPlugin, probeOfficeServerPlugin } from './server-office-bridge.js';
 import { applySourcePersonaLifecycle, inspectSourcePersonaLifecycle, readSourcePersonaLifecycleAvatar, type SourcePersonaLifecycleInspection } from './source-persona-lifecycle.js';
 import { reloadSourceGroupConversation, type Options as SourceGroupReloadOptions } from './source-group-reload.js';
 import { readNativeAudioSettings, readNativeAudioPlaylist, saveNativeAudioSettings, saveNativeAudioPlaylist } from './tavern-helper-audio.js';
@@ -63,7 +64,6 @@ import { SourceImageJimp } from './source-image-codecs.js';
 import { removeGroupGenerationBatch } from './group-activation.js';
 
 const EXTENSION_ID = 'local/JS-Slash-Runner';
-const BRIDGE_VERSION = 'browser-v211';
 const BRIDGE_VERSION = 'browser-v213';
 const AVAILABLE_CAPABILITIES: Record<string, true> = { dom: true, network: true, data: true, audio: true, generation: true, send: true, 'live-chat': true, 'persona-auto': true, files: true, downloads: true };
 const READ_OPERATIONS = new Set([
@@ -1409,12 +1409,31 @@ export async function dispatchTavernHelperBrowser(session: HeadlessSession, inpu
         && !Object.hasOwn(BROWSER_PERSONA_OPERATIONS, operation) && !Object.hasOwn(BROWSER_PERSONA_LIFECYCLE_OPERATIONS, operation)
         && !Object.hasOwn(BROWSER_CHAT_OPERATIONS, operation) && !Object.hasOwn(BROWSER_WORLDBOOK_OPERATIONS, operation)
         && !Object.hasOwn(BROWSER_REGEX_OPERATIONS, operation) && !Object.hasOwn(BROWSER_SLASH_OPERATIONS, operation)
+        && !Object.hasOwn(BROWSER_OFFICE_OPERATIONS, operation)
         && !['settings.save', 'macro.commit', 'files.upload', 'files.delete', 'attachments.link', 'attachments.change',
             'media.upload', 'media.delete', 'avatar-ui.geometry', 'display.mode.set', 'audio.settings.save', 'audio.playlist.save',
             'audio.command', 'scripts.transfer'].includes(operation)) {
         throw new ApiError(422, 'unsupported', 'This browser bridge operation has no authorized native consumer.');
     }
     if (operation.startsWith('audio.')) { checkOwner(session, identity, 'data'); checkOwner(session, identity, 'audio'); }
+    if (Object.hasOwn(BROWSER_OFFICE_OPERATIONS, operation)) {
+        if (body.type !== 'resource') throw new ApiError(400, 'validation', 'Office conversion requires a resource request.');
+        return serializeBrowserState(current, async () => {
+            await checkPlanNow(session, current);
+            checkOwner(session, identity);
+            const recheck = async () => { await checkPlanNow(session, current); checkOwner(session, identity); };
+            if (operation === 'office.probe') {
+                if (Object.keys(args).length) throw new ApiError(400, 'validation', 'office.probe accepts only empty arguments.');
+                const result = await probeOfficeServerPlugin();
+                await recheck();
+                return { status: 'done', result };
+            }
+            if (Object.keys(args).some(key => key !== 'data') || !Object.hasOwn(args, 'data')) throw new ApiError(400, 'validation', 'office.parse requires only base64 data.');
+            const result = await parseOfficeServerPlugin(args.data);
+            await recheck();
+            return { status: 'done', result };
+        });
+    }
     if (Object.hasOwn(BROWSER_PERSONA_LIFECYCLE_OPERATIONS, operation)) {
         const receipt = await current.personaLifecycle.dispatch(operation, args, body.requestId as string);
         const result = receipt.result as { state?: string; result?: { requiresReview?: boolean }; error?: unknown } | undefined;

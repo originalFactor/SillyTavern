@@ -1,6 +1,6 @@
 # JS-Slash-Runner native Headless extension specification
 
-**Status:** design specification  
+**Status:** complete — native extension implemented and verified; current per-export boundaries are recorded in [the compatibility inventory](js-slash-runner-native-compatibility.md).  
 **Scope:** a first-party, native Headless implementation of JS-Slash-Runner (Tavern Helper), independent of the legacy ST browser-extension adapter.  
 **Compatibility baseline:** the repository's inspected JS-Slash-Runner 4.12.2 checkout; pin and record its exact source revision for every acceptance run.
 

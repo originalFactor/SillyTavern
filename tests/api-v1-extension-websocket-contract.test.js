@@ -36,6 +36,9 @@ describe('extension browser IPC catalog and schemas', () => {
 
     test('enforces operation payload schemas and bounded frames', () => {
         expect(parseExtensionBrowserIpcRequest(request({ operation: 'setSendButtonsEnabled', selection: undefined, payload: { enabled: true } }))).toMatchObject({ operation: 'setSendButtonsEnabled' });
+        expect(parseExtensionBrowserIpcRequest(request({ operation: 'reloadCurrentChat' }))).toMatchObject({ operation: 'reloadCurrentChat', payload: {} });
+        expect(() => parseExtensionBrowserIpcRequest(request({ operation: 'reloadCurrentChat', payload: { extra: true } }))).toThrow('payload');
+        expect(() => parseExtensionBrowserIpcRequest(request({ operation: 'reloadCurrentChat', selection: undefined }))).toThrow('selection');
         expect(() => parseExtensionBrowserIpcRequest(request({ operation: 'setSendButtonsEnabled', payload: { enabled: 'true' } }))).toThrow('payload');
         expect(() => parseExtensionBrowserIpcRequest(request({ payload: { extra: 'x' } }))).toThrow('payload');
         expect(() => parseExtensionBrowserIpcRequest(request({ surfaceEpoch: 'x'.repeat(129) }))).toThrow('surfaceEpoch');

@@ -1258,6 +1258,21 @@ describe('actual source host pending-input ownership', () => {
         window.fflate = fflate;
         window.__loadSourcePdf = () => import('pdfjs-dist/legacy/build/pdf.mjs');
         Object.defineProperty(window, 'crypto', { value: { getRandomValues: webcrypto.getRandomValues.bind(webcrypto) }, configurable: true });
+        const resourceCalls = [];
+        if (options.resources) {
+            let receive;
+            window.__extensionEmbedding = {
+                onMessage(handler) { receive = handler; },
+                postMessage(message) {
+                    if (message.type !== 'resource') return;
+                    const handler = options.resources[message.operation];
+                    resourceCalls.push([message.operation, message.args]);
+                    if (!handler) return receive({ channel: message.channel, type: 'result', id: message.id, error: 'Unexpected resource request.' });
+                    try { receive({ channel: message.channel, type: 'result', id: message.id, value: handler(message.args) }); }
+                    catch (error) { receive({ channel: message.channel, type: 'result', id: message.id, error: error.message }); }
+                },
+            };
+        }
         const put = jest.fn(upload ?? (async name => '/user/files/' + name));
         const modules = Object.fromEntries(['/scripts/power-user.js', '/scripts/reasoning.js', '/scripts/macros.js', '/scripts/RossAscends-mods.js', '/scripts/tokenizers.js', '/scripts/tags.js'].map(name => [name, {}]));
         modules['/scripts/power-user.js'].power_user = { message_token_count_enabled: false };
@@ -1297,7 +1312,7 @@ describe('actual source host pending-input ownership', () => {
         ];
         expect(() => install(...args)).toThrow(captured);
         const changes = jest.fn(); input.addEventListener('input', changes);
-        return { source, script: modules.sourceScript, input, fileInput, form, put, changes, window, attachments, register: attachments.fileAttachments.registerFileConverter };
+        return { source, script: modules.sourceScript, input, fileInput, form, put, changes, window, attachments, resourceCalls, register: attachments.fileAttachments.registerFileConverter };
     }
     test.each(['application/x-article', 'application/vnd.oasis.opendocument.graphics', 'application/vnd.openxmlformats-officedocument.custom'].flatMap(type =>
         ['ordinary', 'group', 'message', 'bank'].map(kind => ({ type, kind }))))('uses the first matching converter once with the original file for $kind ($type)', async ({ type, kind }) => {
@@ -1327,6 +1342,30 @@ describe('actual source host pending-input ownership', () => {
         } finally { error.mockRestore(); }
         await f.source.takeInput('normal', false, new AbortController().signal);
         expect(f.put.mock.calls[0][1]).toBe(btoa('a b')); expect(convert).not.toHaveBeenCalled();
+    });
+    test('uses the server Office plugin before registered converters and normalized text', async () => {
+        const bytes = Uint8Array.of(0x50, 0x4b, 0x03, 0x04);
+        const file = new File([bytes], 'article.docx', { type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' });
+        const resources = {
+            'office.probe': () => ({ ok: true }),
+            'office.parse': ({ data }) => {
+                expect(data).toBe(`data:${file.type};base64,${Buffer.from(bytes).toString('base64')}`);
+                return { ok: true, text: ' Office\ttext\r\n\n\n\n\n\n' };
+            },
+        };
+        const f = inputHost(undefined, undefined, { file, resources }), convert = jest.fn(() => 'wrong');
+        f.register('application/*', convert);
+        await f.source.takeInput('normal', false, new AbortController().signal);
+        expect(convert).not.toHaveBeenCalled();
+        expect(f.resourceCalls.map(call => call[0])).toEqual(['office.probe', 'office.parse']);
+        expect(f.put.mock.calls).toEqual([[expect.stringMatching(/\.txt$/), Buffer.from('Office text').toString('base64')]]);
+    });
+    test('rejects Office upload when the server plugin probe is unavailable', async () => {
+        const file = new File([Uint8Array.of(1)], 'article.odt', { type: 'application/vnd.oasis.opendocument.text' });
+        const f = inputHost(undefined, undefined, { file, resources: { 'office.probe': () => ({ ok: false }) } });
+        await expect(f.source.takeInput('normal', false, new AbortController().signal)).rejects.toThrow('Importing Office documents requires a server plugin.');
+        expect(f.resourceCalls.map(call => call[0])).toEqual(['office.probe']);
+        expect(f.put).not.toHaveBeenCalled();
     });
     test.each(['failure', 'binary', 'non-string', 'oversize', 'cancel', 'pagehide', 'freeze'])('never uploads a raw file or late converter result after %s', async reason => {
         const file = new File(['original'], 'note.bin', { type: 'application/vnd.oasis.opendocument.graphics' });

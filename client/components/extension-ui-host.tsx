@@ -14,10 +14,11 @@ type HostSession = {
   channel: string; abort: AbortController; socket?: ReturnType<typeof openExtensionSocket>;
   ready: boolean; stopped: boolean; promptSequence: number;
   authorNoteInit?: Promise<void>;
+  requests?: Map<string, { fingerprint: string; result: Promise<Record<string, unknown>> }>;
   promptRead?: { id: number; resolve: (value: ExtensionPromptSnapshot) => void; reject: (error: Error) => void };
 };
 
-export function ExtensionUiHost({ extension, readOnly, onDirtyChange, externalDirty = false, onPrintMessages, onSetSendButtonsEnabled, onInitializeAuthorsNote, onRetireAuthorsNote, selection, generationState, onRegisterPromptSource }: { extension: Data; readOnly: boolean; onDirtyChange: (dirty: boolean) => void; externalDirty?: boolean; onPrintMessages?: (signal?: AbortSignal) => Promise<void>; onSetSendButtonsEnabled?: (enabled: boolean, signal: AbortSignal) => void; onInitializeAuthorsNote?: (owner: string, signal: AbortSignal) => void | Promise<void>; onRetireAuthorsNote?: (owner: string) => void; selection?: ExtensionChatSelection; generationState?: ExtensionGenerationState; onRegisterPromptSource?: ExtensionPromptSourceRegistrar }) {
+export function ExtensionUiHost({ extension, readOnly, onDirtyChange, externalDirty = false, onPrintMessages, onReloadCurrentChat, onSetSendButtonsEnabled, onInitializeAuthorsNote, onRetireAuthorsNote, selection, generationState, onRegisterPromptSource }: { extension: Data; readOnly: boolean; onDirtyChange: (dirty: boolean) => void; externalDirty?: boolean; onPrintMessages?: (signal?: AbortSignal) => Promise<void>; onReloadCurrentChat?: (signal?: AbortSignal) => Promise<void>; onSetSendButtonsEnabled?: (enabled: boolean, signal: AbortSignal) => void; onInitializeAuthorsNote?: (owner: string, signal: AbortSignal) => void | Promise<void>; onRetireAuthorsNote?: (owner: string) => void; selection?: ExtensionChatSelection; generationState?: ExtensionGenerationState; onRegisterPromptSource?: ExtensionPromptSourceRegistrar }) {
   const { t, locale } = useI18n();
   const [frameDocument, setFrameDocument] = useState("");
   const [busy, setBusy] = useState(false), [ready, setReady] = useState(false);
@@ -71,27 +72,57 @@ export function ExtensionUiHost({ extension, readOnly, onDirtyChange, externalDi
               return;
             }
             if (message.type === "client-request") {
-              void (async () => {
-                const receipt = (status: "applied" | "rejected" | "cancelled", error?: string, observation?: Record<string, unknown>) => ({
-                  type: "operation-receipt", version: 1, operation: message.operation, operationId: message.operationId,
-                  sequence: message.sequence, ownerId: message.ownerId, executionId: message.executionId,
-                  surfaceEpoch: message.surfaceEpoch, status, ...(error ? { error: error.slice(0, 4096) } : {}),
-                  ...(observation ? { observation } : {}),
-                });
+              const receipt = (status: "applied" | "rejected" | "cancelled", error?: string, observation?: Record<string, unknown>) => ({
+                type: "operation-receipt", version: 1, operation: message.operation, operationId: message.operationId,
+                sequence: message.sequence, ownerId: message.ownerId, executionId: message.executionId,
+                surfaceEpoch: message.surfaceEpoch, status, ...(error ? { error: error.slice(0, 4096) } : {}),
+                ...(observation ? { observation } : {}),
+              });
+              if (typeof message.operationId !== "string" || message.operationId.length === 0 || message.operationId.length > 128) {
+                if (!current.stopped) current.socket?.send(receipt("rejected", "Invalid extension operation request."));
+                return;
+              }
+              const fingerprint = JSON.stringify([message.version, message.operation, message.operationId, message.sequence, message.ownerId,
+                message.executionId, message.surfaceEpoch, message.grantRevision, message.selection, message.deadlineMs, message.payload]);
+              const prior = current.requests?.get(message.operationId);
+              if (prior) {
+                if (prior.fingerprint !== fingerprint) current.socket?.send(receipt("rejected", "Conflicting duplicate extension operation request."));
+                else void prior.result.then(value => { if (!current.stopped) current.socket?.send(value); });
+                return;
+              }
+              current.requests ??= new Map();
+              if (current.requests.size >= 128) {
+                const oldest = current.requests.keys().next().value;
+                if (oldest !== undefined) current.requests.delete(oldest);
+              }
+              const result = (async () => {
                 try {
-                  if (typeof message.operationId !== "string" || !Number.isSafeInteger(message.sequence) || typeof message.ownerId !== "string" || typeof message.executionId !== "string" || typeof message.surfaceEpoch !== "string") throw Error("Invalid extension operation request.");
-                  if (message.operation === "printMessages" && onPrintMessages) await onPrintMessages(current.abort.signal);
-                  else if (message.operation === "setSendButtonsEnabled" && onSetSendButtonsEnabled && typeof message.payload?.enabled === "boolean") await onSetSendButtonsEnabled(message.payload.enabled, current.abort.signal);
-                  else if (message.operation === "initAuthorsNote" && onInitializeAuthorsNote) {
+                  const emptyPayload = !message.payload || typeof message.payload !== "object" || Array.isArray(message.payload) || Object.keys(message.payload).length === 0;
+                  if (message.version !== 1 || typeof message.operation !== "string" || !Number.isSafeInteger(message.sequence) || message.sequence < 1
+                    || typeof message.ownerId !== "string" || typeof message.executionId !== "string" || typeof message.surfaceEpoch !== "string"
+                    || message.surfaceEpoch.length === 0 || message.surfaceEpoch.length > 128 || !Number.isSafeInteger(message.deadlineMs) || message.deadlineMs < 1 || message.deadlineMs > 30000) throw Error("Invalid extension operation request.");
+                  if (message.operation === "printMessages" && onPrintMessages) {
+                    if (!emptyPayload) throw Error("Invalid printMessages payload.");
+                    await onPrintMessages(current.abort.signal);
+                  } else if (message.operation === "reloadCurrentChat" && onReloadCurrentChat) {
+                    if (!emptyPayload) throw Error("Invalid reloadCurrentChat payload.");
+                    await onReloadCurrentChat(current.abort.signal);
+                  } else if (message.operation === "setSendButtonsEnabled" && onSetSendButtonsEnabled && typeof message.payload?.enabled === "boolean"
+                    && Object.keys(message.payload).length === 1) {
+                    await onSetSendButtonsEnabled(message.payload.enabled, current.abort.signal);
+                  } else if (message.operation === "initAuthorsNote" && onInitializeAuthorsNote) {
+                    if (!emptyPayload) throw Error("Invalid initAuthorsNote payload.");
                     if (!current.authorNoteInit) current.authorNoteInit = Promise.resolve(onInitializeAuthorsNote(current.channel, current.abort.signal));
                     await current.authorNoteInit;
                     if (current.stopped || current.abort.signal.aborted) throw Error("Extension interface was retired during Author's Note initialization.");
                   } else throw Error("Unsupported extension client operation.");
-                  if (!current.stopped) current.socket?.send(receipt("applied", undefined, {}));
+                  return receipt("applied", undefined, {});
                 } catch (cause) {
-                  if (!current.stopped) current.socket?.send(receipt(current.abort.signal.aborted ? "cancelled" : "rejected", messageOf(cause)));
+                  return receipt(current.abort.signal.aborted ? "cancelled" : "rejected", messageOf(cause));
                 }
               })();
+              current.requests.set(message.operationId, { fingerprint, result });
+              void result.then(value => { if (!current.stopped) current.socket?.send(value); });
             }
           }, () => {
             if (!active || session.current !== current || current.stopped) return;
@@ -106,9 +137,15 @@ export function ExtensionUiHost({ extension, readOnly, onDirtyChange, externalDi
         try { current.socket?.send(data); } catch (cause) { stop(current); setBusy(false); setError(messageOf(cause)); }
       }
     };
+    const retire = () => { const current = session.current; if (current) stop(current); };
     window.addEventListener("message", receive);
-    return () => { active = false; if (session.current) stop(session.current); window.removeEventListener("message", receive); };
-  }, [extension.id, readOnly, locale, selection, onPrintMessages, onSetSendButtonsEnabled, onInitializeAuthorsNote, onRetireAuthorsNote, onRegisterPromptSource]);
+    window.addEventListener("pagehide", retire);
+    window.addEventListener("freeze", retire);
+    return () => {
+      active = false; window.removeEventListener("pagehide", retire); window.removeEventListener("freeze", retire);
+      if (session.current) stop(session.current); window.removeEventListener("message", receive);
+    };
+  }, [extension.id, readOnly, locale, selection, onPrintMessages, onReloadCurrentChat, onSetSendButtonsEnabled, onInitializeAuthorsNote, onRetireAuthorsNote, onRegisterPromptSource]);
 
   const launch = () => {
     if (!discard()) return;

@@ -2305,8 +2305,8 @@ missing containers. Retired documents reject.
 With independent `data` and `files` approval,
 `chats.uploadFileAttachmentToServer(file,target)` uploads converted text and links
 one descriptor to `ATTACHMENT_SOURCE.GLOBAL`, `.CHAT` or `.CHARACTER` (literal
-`global`, `chat`, `character`). HTML/Markdown, EPUB and PDF conversion are supported;
-Office conversion rejects before upload. Input and converted bytes are
+`global`, `chat`, `character`). HTML/Markdown, EPUB, PDF and Office conversion are supported;
+invalid or unsupported documents reject before upload. Input and converted bytes are
 bounded to 4 MiB. Names use the source timestamp/hash `.txt` scheme; descriptors
 retain the original display name, fresh creation time and source converted-size
 calculation `Math.round(base64.length * .75)` (up to two padding bytes above stored
@@ -2362,8 +2362,22 @@ password-protected documents reject; no raw binary fallback or implicit password
 prompt occurs. Retirement and timeout destroy the parser. Composer, message and
 Data Bank paths share this converter; selecting a file retains the original File
 without conversion. No remote font/CMap URL or upstream static library route is
-provided. Office conversion still requires an unimplemented server-plugin bridge.
-`browser-v199` requires fresh exact-code approval.
+provided. The PDF converter requires fresh `browser-v199` exact-code
+approval; Office conversion is described below.
+
+OOXML and OpenDocument conversion and `utils.extractTextFromOffice(blob)` use
+the source server-plugin bridge for DOCX, XLSX, PPTX, ODT, ODS and ODP files.
+The browser probes `/api/plugins/office/probe` and posts the bounded source
+base64 data URL `{data}` payload (`getBase64Async` format) to
+`/api/plugins/office/parse` through the loaded in-process office plugin. The plugin's text result receives source `postProcessText(false)`
+normalization: carriage returns and tabs normalize, more than four newlines
+collapse to four, whitespace-only lines clear, repeated spaces collapse and
+outer whitespace trims. Probe failure rejects before parse, and parse failures
+reject before upload; composer, message and Data Bank uploads share the
+converter and registered converters cannot override built-ins. Input and
+converted UTF-8 text are bounded to 4 MiB. Selecting a file retains the original
+File without conversion; failed or cancelled conversion never uploads raw input.
+`browser-v212` requires fresh exact-code approval.
 
 Approved data-enabled source browsers also persist `.mes_img_caption` title
 editing through the private durable `media.caption` operation. It takes exactly

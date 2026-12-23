@@ -2614,7 +2614,9 @@ the actual `headerPresent` offset needed to map raw row indexes safely.
 `printMessages` can redraw the latest native transcript page when an extension
 is opened inside a selected conversation. Its parent-only operation waits for
 React's DOM commit and scrolling, returns no chat contents and performs no
-transcript writes; settings-only hosts reject the call.
+transcript writes; settings-only hosts reject the call. `reloadCurrentChat`
+uses the same selected-conversation client redraw operation, then refreshes the
+complete extension chat snapshot and emits source chat-change events.
 Approved source-browser `addOneMessage` separately draws text/participant DOM
 and synchronously returns actual jQuery. It does not append to the frozen native
 chat, save rows or emit rendered events. Fixed source stock avatars are packaged
@@ -2651,9 +2653,14 @@ With separate `files` approval, `chats.registerFileConverter(mimeType, converter
 registers a browser-local text converter for composer, message and Data Bank
 uploads. Custom converters also handle non-built-in document MIME types; the
 reserved built-ins cannot be overridden. EPUB 2/3 uploads extract local chapters
-in spine order, without fetching or running embedded content. PDF and Office
-remain unavailable. EPUB input/output is bounded to 4 MiB; expansion to 32 MiB
-and 2048 entries. Reapprove the updated source browser (`browser-v198`).
+in spine order, without fetching or running embedded content. PDF uploads use
+the bundled PDF.js parser. OOXML/OpenDocument (DOCX, XLSX, PPTX, ODT, ODS, ODP)
+uploads require the loaded server office plugin: the browser probes
+`/api/plugins/office/probe`, posts the bounded source base64 data URL
+`{data}` payload (`getBase64Async` format) to `/api/plugins/office/parse`,
+and applies the source `postProcessText(false)` normalization. Decoded input
+and UTF-8 output are bounded to 4 MiB. Reapprove the updated source browser
+(`browser-v212`).
 `chats.uploadFileAttachmentToServer(file, target)` uploads text and links it to
 the global, character or selected chat Data Bank. Upload and link
 are separate: if a link fails, inspect the stored file before taking further

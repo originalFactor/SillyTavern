@@ -8,11 +8,13 @@ import { createExtensionWebSocket } from '../dist/src/headless/extension-websock
 import { readExtensionSettings, saveExtensionSettings } from '../dist/src/headless/extension-ui.js';
 
 let server, sockets, root, port, oldPlugins;
+let snapshotMessage = 'Initial', snapshotReads = 0;
 const token = 'b'.repeat(64);
 const clients = new Set();
 beforeEach(async () => {
     oldPlugins = process.env.SILLYTAVERN_API_V1_HEADLESSPLUGINS;
     process.env.SILLYTAVERN_API_V1_HEADLESSPLUGINS = 'true';
+    snapshotMessage = 'Initial'; snapshotReads = 0;
     root = fs.mkdtempSync(path.join(os.tmpdir(), 'st-extension-ws-'));
     const extensions = path.join(root, 'extensions');
     const directory = path.join(extensions, 'probe'); fs.mkdirSync(directory, { recursive: true });
@@ -30,7 +32,22 @@ beforeEach(async () => {
     server = http.createServer(async (request, response) => {
         const chunks = []; for await (const chunk of request) chunks.push(chunk);
         expect(request.headers.authorization).toBe(`Bearer ${token}`);
+        const url = new URL(request.url, 'http://127.0.0.1');
+        const pathname = url.pathname.replace(/^\/api\/v1/, '');
+        const json = (value, status = 200) => { response.writeHead(status, { 'Content-Type': 'application/json' }); response.end(JSON.stringify(value)); };
         try {
+            if (request.method === 'GET' && pathname === '/settings') return json({ typed: { main_api: 'openai', power_user: {} } });
+            if (request.method === 'GET' && pathname === '/provider-status') return json({ state: 'unchecked', onlineStatus: 'no_connection', checkedAt: null });
+            if (request.method === 'GET' && pathname === '/characters') return json([{ id: 'char-1', avatar: 'char-1.png', name: 'Ada', revision: 'rev-1' }]);
+            if (request.method === 'GET' && pathname === '/characters/char-1') return json({
+                id: 'char-1', avatar: 'char-1.png', name: 'Ada', revision: 'rev-1',
+                raw: { spec: 'chara_card_v3', spec_version: '3.0', data: { name: 'Ada', first_mes: 'Hello', extensions: {} } },
+                data: { name: 'Ada', description: '', first_mes: 'Hello', extensions: {} },
+            });
+            if (request.method === 'GET' && pathname === '/chats/chat-1/snapshot') {
+                snapshotReads++;
+                return json({ characterId: 'char-1', chatId: 'chat-1', revision: 'a'.repeat(64), headerPresent: true, chatMetadata: {}, messages: [{ name: 'Ada', mes: snapshotMessage }] });
+            }
             const result = saveExtensionSettings(session, 'local/probe', JSON.parse(Buffer.concat(chunks)), request.headers['if-match']);
             response.writeHead(200, { 'Content-Type': 'application/json' }); response.end(JSON.stringify(result));
         } catch (error) {
@@ -55,7 +72,7 @@ function connect(capability = token, snapshotReferences = false, selection) {
     socket.on('open', () => socket.send(JSON.stringify({ type: 'open', token: capability, extensionId: 'local/probe', locale: 'en-US', ...(selection ? { selection } : {}), ...(snapshotReferences ? { snapshotReferences: true } : {}) })));
     socket.on('message', data => { const value = JSON.parse(data); messages.push(value); for (const listener of waiters) listener(value); });
     const wait = predicate => messages.some(predicate) ? Promise.resolve(messages.find(predicate)) : new Promise((resolve, reject) => {
-        const timer = setTimeout(() => { waiters.delete(listener); reject(Error(`Missing WS output: ${JSON.stringify(messages).slice(-1000)}`)); }, 15000);
+        const timer = setTimeout(() => { waiters.delete(listener); reject(Error(`Missing WS output: ${JSON.stringify(messages.map(value => ({ type: value.type, operation: value.operation, message: value.message, error: value.error }))).slice(-2000)}`)); }, 15000);
         const listener = value => { if (predicate(value)) { clearTimeout(timer); waiters.delete(listener); resolve(value); } }; waiters.add(listener);
     });
     return { socket, wait, messages, send: value => socket.send(JSON.stringify({ ...value, seq: ++seq })) };
@@ -150,6 +167,36 @@ describe('authenticated server extension WebSocket', () => {
         expect(replacementRequest.operation).toBe('initAuthorsNote');
         expect(replacement.messages.filter(value => value.type === 'client-request' && value.operation === 'initAuthorsNote')).toHaveLength(1);
         replacement.send({ type: 'operation-receipt', version: 1, operation: replacementRequest.operation, operationId: replacementRequest.operationId, sequence: replacementRequest.sequence, ownerId: replacementRequest.ownerId, executionId: replacementRequest.executionId, surfaceEpoch: replacementRequest.surfaceEpoch, status: 'applied', observation: {} });
+    });
+    test('routes reloadCurrentChat to the connected client and refreshes the server chat snapshot', async () => {
+        fs.writeFileSync(path.join(root, 'extensions', 'probe', 'index.js'), `
+            import { eventSource, event_types } from 'https://extension.invalid/scripts/events.js';
+            $('#extensions_settings').append('<button id="reload">Reload</button>');
+            const button = document.getElementById('reload');
+            const script = window.__extensionHost.modules['/script.js'];
+            eventSource.on(event_types.CHAT_CHANGED, () => { button.dataset.message = script.getChatSnapshot().chat[0]?.mes ?? ''; });
+            $('#reload').on('click', async () => {
+                try {
+                    await script.initialize();
+                    await script.reloadCurrentChat();
+                } catch (error) { button.dataset.error = error.message; }
+            });
+        `);
+        const client = connect(token, false, { kind: 'character', id: 'char-1', chatId: 'chat-1' });
+        await client.wait(value => value.type === 'ready');
+        const dom = await client.wait(value => value.type === 'dom');
+        expect(snapshotReads).toBe(0);
+        client.send({ type: 'event', node: dom.html.match(/data-st-node="(\d+)" id="reload"/)[1], event: 'click' });
+        const request = await client.wait(value => value.type === 'client-request' && value.operation === 'reloadCurrentChat');
+        expect(request.payload).toEqual({});
+        expect(request.selection).toEqual({ characterId: 'char-1', chatId: 'chat-1' });
+        expect(snapshotReads).toBe(1);
+        snapshotMessage = 'Reloaded';
+        client.send({ type: 'operation-receipt', version: 1, operation: request.operation, operationId: request.operationId, sequence: request.sequence, ownerId: request.ownerId, executionId: request.executionId, surfaceEpoch: request.surfaceEpoch, status: 'applied', observation: {} });
+        const updated = await client.wait(value => value.type === 'dom' && value.html.includes('data-message="Reloaded"'));
+        expect(updated.html).not.toContain('data-error');
+        expect(snapshotReads).toBe(2);
+        expect(client.messages.some(value => value.type === 'fatal')).toBe(false);
     });
     test('retains a conflicting settings document and stops the stale writer', async () => {
         const client = connect(); await client.wait(value => value.type === 'ready');

@@ -6,6 +6,7 @@ import { createExtensionVM } from './extension-vm.js';
 import { createExtensionResourceReader, observeExtensionProviderStatus } from './extension-runtime/resources.js';
 import { areHeadlessPluginHooksEnabled } from './plugin-runtime.js';
 import { createExtensionBrowserIpcOperationId, extensionBrowserIpcQueueAvailable, isNextExtensionBrowserIpcSequence, parseExtensionBrowserIpcReceipt, parseExtensionBrowserIpcRequest, type ExtensionBrowserIpcRequest } from './extension-websocket-contract.js';
+import { parseOfficeServerPlugin, probeOfficeServerPlugin } from './server-office-bridge.js';
 import type { HeadlessSession } from './session.js';
 
 const MAX_BYTES = 2 * 1024 * 1024;
@@ -96,6 +97,9 @@ export function createExtensionWebSocket(token: string, port: number, directorie
                     const resource = createExtensionResourceReader(api, abort.signal, {
                         selection, allowPersonaSelection: !readOnly,
                         initializeAuthorsNote: async () => { await requestClient('initAuthorsNote', {}); },
+                        officeProbe: () => probeOfficeServerPlugin(),
+                        officeParse: data => parseOfficeServerPlugin(data),
+                        reloadCurrentChat: async () => { await requestClient('reloadCurrentChat', {}); },
                         ...(message.printMessages === true ? { printMessages: async () => { await requestClient('printMessages', {}); } } : {}),
                         ...(message.sendButtons === true ? { setSendButtonsEnabled: (enabled: boolean) => { void requestClient('setSendButtonsEnabled', { enabled }).catch(() => ws.close(1011, 'Client controls unavailable')); } } : {}),
                     });

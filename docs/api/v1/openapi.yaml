@@ -73,7 +73,8 @@ paths:
         carrying the same operation identity and one terminal status: applied,
         rejected, stale, cancelled or unknown. Duplicate, unmatched, stale-epoch,
         malformed or out-of-order receipts close the connection; no operation is
-        retried. initAuthorsNote and printMessages require a selected conversation.
+        retried. initAuthorsNote, printMessages and reloadCurrentChat require a
+        selected conversation and the latter two accept only an empty payload.
         setSendButtonsEnabled accepts only payload={enabled:boolean}. The server
         bounds pending client operations to 16, request/receipt observations to
         512 KiB and frames to 2 MiB. Unknown outcomes require inspection before a
@@ -2747,12 +2748,15 @@ paths:
                         an account-owned stored file up to 4 MiB, preserves unrelated settings/rows and fences active
                         or unresolved generations, including groups sharing the chat. Metadata is bounded to 1 MiB.
                         Converted size follows Math.round(base64.length * .75), including at most two padding bytes.
-                        Source uploadFileAttachmentToServer supports HTML/Markdown and local EPUB 2/3 conversion;
-                        PDF/Office reject before upload. EPUB uses spine-ordered inert body text without network access.
-                        Its ZIP metadata is checked before inflation: at most 2048 entries, 32 MiB expanded total and
-                        4 MiB per entry; input and UTF-8 output are each bounded to 4 MiB. Unsafe/duplicate paths,
-                        malformed documents and external container/manifest references reject. Inert chapter media
-                        and links are not loaded. browser-v198 requires fresh approval.
+                        Source uploadFileAttachmentToServer supports HTML/Markdown and local EPUB 2/3, PDF,
+                        DOCX/XLSX/PPTX and ODT/ODS/ODP conversion; invalid or unsupported documents reject before upload.
+                        EPUB uses spine-ordered inert body text without network access. Its ZIP metadata is checked
+                        before inflation: at most 2048 entries, 32 MiB expanded total and 4 MiB per entry; input and
+                        UTF-8 output are each bounded to 4 MiB. Unsafe/duplicate paths, malformed documents and
+                        external container/manifest references reject. Inert chapter media and links are not loaded.
+                        Office conversion probes and parses through the loaded server office plugin routes with
+                        a bounded source base64 data URL and source postProcessText(false) normalization; decoded
+                        input and UTF-8 output are limited to 4 MiB. browser-v212 requires fresh approval.
                         Upload and link are separate durable operations; failed linkage may leave an
                         uploaded file for inspection. Duplicates never append again and uncertain receipts never replay.
                         Cancellation, retirement, changed selection/plan and stale revisions block late publication.
@@ -5994,7 +5998,7 @@ components:
       maxProperties: 2
     ExtensionBrowserIpcOperation:
       type: string
-      enum: [initAuthorsNote, printMessages, setSendButtonsEnabled]
+      enum: [initAuthorsNote, printMessages, reloadCurrentChat, setSendButtonsEnabled]
     ExtensionBrowserIpcRequest:
       type: object
       additionalProperties: false

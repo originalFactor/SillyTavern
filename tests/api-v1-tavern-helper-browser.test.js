@@ -24,6 +24,7 @@ import { createBrowserRegexService } from '../dist/src/headless/tavern-helper-br
 import { clearGenerations, createGeneration, fail } from '../dist/src/headless/generation-store.js';
 import { formatBytes, setConfigFilePath } from '../dist/src/util.js';
 import { SourceImageJimp } from '../dist/src/headless/source-image-codecs.js';
+import { clearServerPluginRouters, registerServerPluginRouter } from '../dist/src/plugin-routes.js';
 
 let root, directories, session, server, base, extension;
 const privateKey = 'saved-provider-credential-must-not-reach-browser';
@@ -1465,6 +1466,31 @@ describe('source-browser Tavern files', () => {
         expect(duplicate.status).toBe(409);
         expect(readBrowserExecutionOwner(session).status).toBe('unknown');
         expect(fs.readFileSync(file, 'utf8')).toBe('Operator inspected');
+    });
+    test('routes approved browser Office probe and parse through the loaded server office plugin', async () => {
+        const { owner } = await admitted({}, ['dom', 'network', 'data']);
+        clearServerPluginRouters();
+        try {
+            expect((await browserResource(owner, 'office-missing-probe', 'office.probe', {})).body.result).toEqual({ ok: false });
+            const calls = [];
+            registerServerPluginRouter('office', (request, response, next) => {
+                calls.push([request.method, request.url, request.body]);
+                if (request.url === '/probe') return response.status(200).type('text/plain').send('ok');
+                if (request.url === '/parse') return response.status(200).type('text/plain').send('Office text');
+                next();
+            });
+            expect((await browserResource(owner, 'office-probe', 'office.probe', {})).body.result).toEqual({ ok: true });
+            const data = `data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64,${Buffer.from('Office').toString('base64')}`;
+            expect((await browserResource(owner, 'office-parse', 'office.parse', { data })).body.result).toEqual({ ok: true, text: 'Office text' });
+            expect(calls).toEqual([
+                ['POST', '/probe', {}],
+                ['POST', '/parse', { data }],
+            ]);
+            expect((await browserResource(owner, 'office-forged', 'office.parse', { data, extra: true })).status).toBe(400);
+            expect((await browserResource(owner, 'office-probe-args', 'office.probe', { extra: true })).status).toBe(400);
+        } finally {
+            clearServerPluginRouters();
+        }
     });
     test('rejects forged file arguments and escaping reads without touching account data', async () => {
         const { owner } = await admitted({}, ['dom', 'network', 'data', 'files']);

@@ -7,7 +7,7 @@ export type ExtensionChatSelection = { kind: 'character'; id: string; chatId?: s
 
 // Parent-only adapter. Extension messages select an operation, never an API
 // path, URL, method, header or revision. Authentication stays in the bound API.
-export function createExtensionResourceReader(api: <T>(path: string, init?: ApiRequestInit) => Promise<T>, signal?: AbortSignal, options: { selection?: ExtensionChatSelection; allowPersonaSelection?: boolean; freshChatReads?: boolean; sourcePersonas?: boolean; extensionStates?: boolean; isCurrent?: () => boolean; printMessages?: (signal?: AbortSignal) => Promise<void>; setSendButtonsEnabled?: (enabled: boolean, signal: AbortSignal) => void; initializeAuthorsNote?: (signal?: AbortSignal) => Promise<void> } = {}) {
+export function createExtensionResourceReader(api: <T>(path: string, init?: ApiRequestInit) => Promise<T>, signal?: AbortSignal, options: { selection?: ExtensionChatSelection; allowPersonaSelection?: boolean; freshChatReads?: boolean; sourcePersonas?: boolean; extensionStates?: boolean; isCurrent?: () => boolean; printMessages?: (signal?: AbortSignal) => Promise<void>; setSendButtonsEnabled?: (enabled: boolean, signal: AbortSignal) => void; initializeAuthorsNote?: (signal?: AbortSignal) => Promise<void>; officeProbe?: () => Promise<{ ok: boolean }>; officeParse?: (data: unknown) => Promise<{ ok: boolean; text?: string }>; reloadCurrentChat?: (signal?: AbortSignal) => Promise<void> } = {}) {
     const checkCurrent = () => { if (signal?.aborted || (options.isCurrent && !options.isCurrent())) throw Error('Extension session was replaced or aborted. Reload before continuing.'); };
     // Capture parent-owned identity. A frame can neither supply nor retarget it.
     const selection = options.selection && { ...options.selection };
@@ -589,6 +589,32 @@ export function createExtensionResourceReader(api: <T>(path: string, init?: ApiR
             // Completion only. No transcript, identity, credentials or API paths
             // cross into the frame, and the caller cannot choose a different chat.
             return null;
+        }
+        if (operation === 'chat.reloadCurrentChat') {
+            if (!args || typeof args !== 'object' || Array.isArray(args) || Object.keys(args).length) throw Error('Invalid extension resource arguments.');
+            if (!selection || !options.reloadCurrentChat) throw Error('reloadCurrentChat (an extension interface opened inside a selected conversation is not bound)');
+            await options.reloadCurrentChat(signal);
+            checkCurrent();
+            chatSnapshot = undefined;
+            return null;
+        }
+        if (operation === 'office.probe') {
+            if (!args || typeof args !== 'object' || Array.isArray(args) || Object.keys(args).length) throw Error('Invalid extension resource arguments.');
+            if (!options.officeProbe) throw Error('Office conversion requires the server plugin bridge.');
+            const result = await options.officeProbe();
+            checkCurrent();
+            if (!result || typeof result.ok !== 'boolean') throw Error('Invalid Office probe response.');
+            return { ok: result.ok };
+        }
+        if (operation === 'office.parse') {
+            if (!args || typeof args !== 'object' || Array.isArray(args) || Object.keys(args).length !== 1 || !Object.hasOwn(args, 'data')) throw Error('Invalid extension resource arguments.');
+            const data = (args as Record<string, unknown>).data;
+            if (typeof data !== 'string') throw Error('Invalid extension resource arguments.');
+            if (!options.officeParse) throw Error('Office conversion requires the server plugin bridge.');
+            const result = await options.officeParse(data);
+            checkCurrent();
+            if (!result || typeof result.ok !== 'boolean' || result.ok && typeof result.text !== 'string') throw Error('Invalid Office parse response.');
+            return result;
         }
         if (operation === 'script.cleanupSettings') {
             if (!args || typeof args !== 'object' || Array.isArray(args) || Object.keys(args).length) throw Error('Invalid extension resource arguments.');

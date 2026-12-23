@@ -4700,8 +4700,8 @@ bounded UTF-8 text upload-to-message as described below. MIME-selected Markdown
 cleanup and HTML conversion use the source DOMPurify/Readability and fallback
 selector pipeline; converter failure or cancellation never falls back to raw HTML.
 Original and converted aggregate bytes are bounded independently. Data Bank
-links and message media use the separate paths below. Local EPUB spine and PDF page
-text extraction are supported; Office conversion and caption lifecycles remain incomplete.
+links and message media use the separate paths below. Local EPUB spine, PDF page
+and server-office OOXML/OpenDocument text extraction are supported; caption lifecycles remain incomplete.
 No legacy images route is restored.
 
 Source `chats.hideChatMessageRange` and deprecated `hideChatMessage` /
@@ -5663,6 +5663,17 @@ This does not implement source menu rendering or conversation navigation. It is
 distinct from the native Helper `getCharacters()` described below, which re-reads
 native character/group snapshots without menu rendering or chat navigation.
 
+`browser-v212` adds approved-browser Office conversion and
+`utils.extractTextFromOffice(blob)` for OOXML (DOCX, XLSX, PPTX) and
+OpenDocument (ODT, ODS, ODP) files through the source server-plugin bridge.
+The browser probes `POST /api/plugins/office/probe` and posts the bounded
+source base64 data URL `{data}` payload to `POST /api/plugins/office/parse`
+through the loaded in-process plugin; response text receives the source `postProcessText(false)`
+rules. Probe failure rejects before parse; built-in conversion takes precedence
+over registered converters; failed or cancelled conversion never uploads raw
+input. Input and converted UTF-8 text are bounded to 4 MiB. Earlier browser
+approvals require fresh review.
+
 `browser-v39` adds the explicit native bridge extension
 `new AutoExecuteHandler(callerSettings).bindLifecycle()`. It returns
 `{ ready: Promise<void>, dispose() }`; repeated binding on the same handler is
@@ -6122,9 +6133,9 @@ names the exact source absence or security boundary.
 
 ### `extension-websocket` typed IPC foundation (`ipc-v1`)
 
-`src/headless/extension-websocket-contract.ts` now defines the versioned operation catalog and bounded request/receipt schemas for the three currently server-initiated client operations: `initAuthorsNote`, `printMessages`, and `setSendButtonsEnabled`. Requests bind operation ID, monotonic operation sequence, owner, execution, surface epoch, grant revision and selected conversation; receipts bind the same identity and expose only `applied`, `rejected`, `stale`, `cancelled` or `unknown` terminal states. Payloads and observations are bounded; accepted observations are frozen; duplicate or stale receipts are rejected without replay. `src/headless/extension-websocket.ts` uses a 16-request pending bound, ten-second deadlines, connection cleanup and typed receipt validation. `client/components/extension-ui-host.tsx` returns the typed receipts. Focused proof: `tests/api-v1-extension-websocket-contract.test.js` and the full `tests/api-v1-extension-websocket.test.js` suite, including invalid authentication, out-of-order sequence rejection, unknown operations, stale epochs, deadline bounds, oversized observations/frames, queue exhaustion bounds, disconnect cleanup and duplicate receipt rejection.
+`src/headless/extension-websocket-contract.ts` now defines the versioned operation catalog and bounded request/receipt schemas for the four currently server-initiated client operations: `initAuthorsNote`, `printMessages`, `reloadCurrentChat`, and `setSendButtonsEnabled`. Requests bind operation ID, monotonic operation sequence, owner, execution, surface epoch, grant revision and selected conversation; receipts bind the same identity and expose only `applied`, `rejected`, `stale`, `cancelled` or `unknown` terminal states. Payloads and observations are bounded; accepted observations are frozen; duplicate or stale receipts are rejected without replay. `src/headless/extension-websocket.ts` uses a 16-request pending bound, ten-second deadlines, connection cleanup and typed receipt validation. `client/components/extension-ui-host.tsx` returns the typed receipts. Focused proof: `tests/api-v1-extension-websocket-contract.test.js` and the full `tests/api-v1-extension-websocket.test.js` suite, including invalid authentication, out-of-order sequence rejection, unknown operations, stale epochs, deadline bounds, oversized observations/frames, queue exhaustion bounds, disconnect cleanup and duplicate receipt rejection.
 
-This closes only the IPC schema/dispatch foundation for those three internal operations. It does not establish the complete source-browser operation catalog, browser DOM parity, mutation receipts with durable revision/receipt keys, or full JS-Slash-Runner integration; broad capability flags remain unchanged.
+This closes only the IPC schema/dispatch foundation for those four internal operations. `reloadCurrentChat` requires a selected conversation and an empty payload; the server VM routes it to the connected client, waits for its applied receipt, then refreshes `chat.snapshot` and emits the source chat change events. The connected client also deduplicates exact operation identities without re-executing callbacks and aborts pending operations on pagehide/freeze before closing its socket. It does not establish the complete source-browser operation catalog, browser DOM parity, mutation receipts with durable revision/receipt keys, or full JS-Slash-Runner integration; broad capability flags remain unchanged.
 
 Every source family above has an explicit native boundary; callable names alone are not completion evidence. The following contracts are still missing and must not be marked supported by the full feature flags:
 
@@ -6208,7 +6219,8 @@ inspection/link revisions cover raw containers and the complete transcript;
 ownership, selected group member and shared generation fences prevent stale
 publication. Duplicate receipts never append twice. Upload/link are not atomic:
 failure can leave a file for inspection, without automatic retry. HTML/Markdown
-and local EPUB 2/3 and PDF conversion work; built-in Office conversion remains unavailable. Other
+and local EPUB 2/3, PDF and OOXML/OpenDocument conversion work through built-ins
+or the loaded server office plugin. Other
 document MIME types can use an explicitly registered converter. Under `data`
 and `files` approval, `chats.registerFileConverter` adds realm-local converters
 after built-ins, using first-match exact or trailing-star MIME prefix order.
@@ -6634,7 +6646,14 @@ documents are limited to 2048 pages and a 10-second deadline. Realm retirement,
 failure or timeout destroys the parser; no binary fallback or automatic retry occurs.
 `utils.extractTextFromPDF` shares the same converter as composer, message and Data Bank
 uploads. No upstream library route is restored; `browser-v199` requires fresh approval.
-Office extraction still requires an unimplemented server-plugin integration.
+OOXML/OpenDocument extraction uses the source server-plugin bridge in the
+approved browser: DOCX, XLSX, PPTX, ODT, ODS and ODP files probe and parse
+through `POST /api/plugins/office/probe` and `/parse` via the loaded server
+plugin, with `{data}` carrying the bounded source base64 data URL and output
+normalized by source `postProcessText(false)`. Approved-browser bridge operations are owner-checked
+and recheck the plan after awaiting the plugin. Extension VM resource readers
+expose the same in-process probe/parse bridge without loopback HTTP. No local
+parser or network access is used; `browser-v212` requires fresh approval.
 Modern `extra.files` metadata is staged with the user row and its completion;
 decline/cancellation/provider failure leaves the uploaded account file available
 for inspection but never publishes or replays the staged row. Upload attempts

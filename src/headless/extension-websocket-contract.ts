@@ -15,7 +15,7 @@ export type ExtensionBrowserIpcSelection = {
     groupId?: string;
     chatId?: string;
 };
-export type ExtensionBrowserIpcOperation = 'initAuthorsNote' | 'printMessages' | 'setSendButtonsEnabled';
+export type ExtensionBrowserIpcOperation = 'initAuthorsNote' | 'printMessages' | 'reloadCurrentChat' | 'setSendButtonsEnabled';
 export type ExtensionBrowserIpcTerminal = 'applied' | 'rejected' | 'stale' | 'cancelled' | 'unknown';
 
 export type ExtensionBrowserIpcOperationSpec = {
@@ -28,6 +28,7 @@ export type ExtensionBrowserIpcOperationSpec = {
 export const EXTENSION_BROWSER_IPC_OPERATIONS: Readonly<Record<ExtensionBrowserIpcOperation, ExtensionBrowserIpcOperationSpec>> = Object.freeze({
     initAuthorsNote: Object.freeze({ capability: 'dom', requiresSelection: true, mutation: false, maxPayloadBytes: 1024 }),
     printMessages: Object.freeze({ capability: 'dom', requiresSelection: true, mutation: false, maxPayloadBytes: 1024 }),
+    reloadCurrentChat: Object.freeze({ capability: 'dom', requiresSelection: true, mutation: false, maxPayloadBytes: 1024 }),
     setSendButtonsEnabled: Object.freeze({ capability: 'dom', requiresSelection: false, mutation: false, maxPayloadBytes: 1024 }),
 });
 

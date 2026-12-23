@@ -228,10 +228,16 @@ This document and the companion specification define scope and gates; they do
 not claim the full port is implemented. The latest compatibility inventory
 contains substantial verified behavior and explicit remaining boundaries. The
 implementation sessions must re-check current code and evidence rather than
-blindly implementing every broad category above. In particular, the latest
-continuation work only corrected native refresh/redraw test expectations and
-passed `pnpm build` plus the four focused Jest suites recorded in the handoff;
-that result is not full integration acceptance.
+blindly implementing every broad category above. The latest continuation wired
+Office conversion to the loaded in-process server plugin bridge (source
+probe/parse with a bounded base64 data URL and `postProcessText(false)`
+normalization),
+added selected-conversation `reloadCurrentChat` to the typed extension
+WebSocket IPC with client redraw and fresh server snapshot/event handling,
+updated its docs/schema, and passed `pnpm build`, client lint/build, and focused
+backend/client extension suites; broader browser/Android acceptance still needs
+the package-specific Chrome evidence and remaining explicit inventory
+boundaries.
 
 The following continuation closed three executable contracts with tests
 (recorded in the inventory's Remaining closure checklist):
